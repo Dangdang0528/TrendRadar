@@ -1,7 +1,7 @@
 # coding=utf-8
 """Pydantic schemas:投递渠道"""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
@@ -62,9 +62,28 @@ class ChannelOut(BaseModel):
 
 
 class ChannelTestResult(BaseModel):
-    """渠道测试结果"""
+    """渠道测试结果(一次真实投递)"""
 
     success: bool
     message: str
     channel: str
     sent_at: datetime
+    items: int = 0
+    report_type: str | None = None
+
+
+class DeliveryLogOut(BaseModel):
+    """投递记录"""
+
+    id: int
+    channel: str
+    channel_id: int | None = None
+    trigger: str
+    report_date: date
+    status: str
+    items: int = 0
+    detail: str | None = None
+    error: str | None = None
+    sent_at: datetime
+
+    model_config = {"from_attributes": True}

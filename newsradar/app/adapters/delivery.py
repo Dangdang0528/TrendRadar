@@ -13,7 +13,6 @@ from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.config_provider import UserCtx
@@ -125,41 +124,72 @@ def build_notification_config(
     return config
 
 
-async def _upsert_logs(
+def _count_items(report_data: dict, rss_stats: list[dict] | None) -> int:
+    """统计本次投递包含的条目数(用于投递记录)"""
+    total = 0
+    for group in report_data.get("stats") or []:
+        total += len(group.get("titles") or [])
+    for group in rss_stats or []:
+        total += len(group.get("items") or group.get("titles") or [])
+    return total
+
+
+async def record_delivery(
     db: AsyncSession,
+    *,
     user_id: int,
-    results: dict[str, bool],
-    report_date: date,
+    channel: str,
+    channel_id: int | None,
+    trigger: str,
+    status: str,
+    report_date: date | None = None,
+    items: int = 0,
+    detail: str | None = None,
+    error: str | None = None,
 ) -> None:
-    """按 (user_id, channel, report_date) 写/更新推送日志"""
+    """写入一条投递记录(每次投递一行,不做按天去重)"""
     from app.models.notification_log import NotificationLog
 
+    db.add(
+        NotificationLog(
+            user_id=user_id,
+            channel=channel,
+            channel_id=channel_id,
+            trigger=trigger,
+            report_date=report_date or datetime.now(timezone.utc).date(),
+            status=status,
+            items=items,
+            detail=detail,
+            error=error,
+        )
+    )
+    await db.flush()
+
+
+async def _record_logs(
+    db: AsyncSession,
+    user: UserCtx,
+    results: dict[str, bool],
+    report_date: date,
+    *,
+    trigger: str,
+    items: int,
+) -> None:
+    """把 dispatcher 的逐渠道结果写入投递记录"""
+    channel_ids = {c.channel: c.id for c in user.channels}
     for dispatch_key, ok in results.items():
         channel = _DISPATCH_KEY_TO_CHANNEL.get(dispatch_key, dispatch_key)
-        row = (
-            await db.execute(
-                select(NotificationLog).where(
-                    NotificationLog.user_id == user_id,
-                    NotificationLog.channel == channel,
-                    NotificationLog.report_date == report_date,
-                )
-            )
-        ).scalar_one_or_none()
-
-        status = "success" if ok else "failed"
-        if row:
-            row.status = status
-            row.sent_at = datetime.now(timezone.utc)
-        else:
-            db.add(
-                NotificationLog(
-                    user_id=user_id,
-                    channel=channel,
-                    report_date=report_date,
-                    status=status,
-                )
-            )
-    await db.flush()
+        await record_delivery(
+            db,
+            user_id=user.user_id,
+            channel=channel,
+            channel_id=channel_ids.get(channel),
+            trigger=trigger,
+            status="success" if ok else "failed",
+            report_date=report_date,
+            items=items,
+            detail="投递成功" if ok else "渠道返回失败",
+        )
 
 
 def _has_content(report_data: dict, rss_stats: list[dict] | None) -> bool:
@@ -203,11 +233,14 @@ async def deliver_report_for_user(
     new_titles: dict | None = None,
     id_to_name: dict | None = None,
     failed_ids: list | None = None,
+    trigger: str = "schedule",
 ) -> dict[str, Any]:
     """渲染报告并投递到用户在 channel_filter 允许范围内的已启用渠道。
 
+    trigger 用于投递记录区分来源:schedule / test / manual。
+
     Returns:
-        {"enabled", "skipped", "reason", "report_type", "results", "html_path"}
+        {"enabled", "skipped", "reason", "report_type", "results", "html_path", "items"}
     """
     mode = user.schedule.report_mode
     report_type = report_type_for_mode(mode)
@@ -215,7 +248,7 @@ async def deliver_report_for_user(
     if not user.channels:
         return {
             "enabled": False, "skipped": True, "reason": "未配置投递渠道",
-            "report_type": report_type, "results": {},
+            "report_type": report_type, "results": {}, "items": 0,
         }
 
     allowed = selected_channels(
@@ -224,14 +257,14 @@ async def deliver_report_for_user(
     if not allowed:
         return {
             "enabled": False, "skipped": True, "reason": "渠道被 channel_filter 规则排除",
-            "report_type": report_type, "results": {},
+            "report_type": report_type, "results": {}, "items": 0,
         }
 
     config = build_notification_config(user, allowed=allowed)
     if not any(k for k in ("FEISHU_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "GENERIC_WEBHOOK_URL", "EMAIL_FROM") if config.get(k)):
         return {
             "enabled": False, "skipped": True, "reason": "渠道凭证不完整",
-            "report_type": report_type, "results": {},
+            "report_type": report_type, "results": {}, "items": 0,
         }
 
     tz = ZoneInfo(user.timezone or "Asia/Shanghai")
@@ -240,10 +273,11 @@ async def deliver_report_for_user(
     report_data = build_report_data(
         stats, mode=mode, new_titles=new_titles, id_to_name=id_to_name, failed_ids=failed_ids,
     )
+    items = _count_items(report_data, rss_stats)
     if not _has_content(report_data, rss_stats):
         return {
             "enabled": True, "skipped": True, "reason": "无匹配内容,跳过投递",
-            "report_type": report_type, "results": {},
+            "report_type": report_type, "results": {}, "items": 0,
         }
 
     html_path = None
@@ -268,7 +302,9 @@ async def deliver_report_for_user(
         get_time_func=get_time_func,
     )
 
-    await _upsert_logs(db, user.user_id, results, get_time_func().date())
+    await _record_logs(
+        db, user, results, get_time_func().date(), trigger=trigger, items=items,
+    )
 
     return {
         "enabled": True,
@@ -277,4 +313,5 @@ async def deliver_report_for_user(
         "report_type": report_type,
         "results": {_DISPATCH_KEY_TO_CHANNEL.get(k, k): v for k, v in results.items()},
         "html_path": html_path,
+        "items": items,
     }

@@ -118,6 +118,25 @@ export interface ChannelTestResult {
   message: string
   channel: string
   sent_at: string
+  items: number
+  report_type: string | null
+}
+
+export type DeliveryTrigger = 'schedule' | 'test' | 'manual'
+export type DeliveryStatus = 'success' | 'failed' | 'skipped'
+
+/** 一次投递记录 */
+export interface DeliveryLog {
+  id: number
+  channel: string
+  channel_id: number | null
+  trigger: DeliveryTrigger
+  report_date: string
+  status: DeliveryStatus
+  items: number
+  detail: string | null
+  error: string | null
+  sent_at: string
 }
 
 /** 调试:热榜条目(供试抓正文选源) */

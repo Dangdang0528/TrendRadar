@@ -5,6 +5,7 @@ import type {
   Channel,
   ChannelTestResult,
   CrawlRunState,
+  DeliveryLog,
   ExtractResult,
   GlobalFilterWords,
   HotlistOut,
@@ -142,6 +143,7 @@ export const api = {
   ) => request<Channel>(`/channels/${id}`, { method: 'PATCH', body }),
   deleteChannel: (id: number) => request<void>(`/channels/${id}`, { method: 'DELETE' }),
   testChannel: (id: number) => request<ChannelTestResult>(`/channels/${id}/test`, { method: 'POST' }),
+  deliveries: (limit = 50) => request<DeliveryLog[]>(`/channels/deliveries?limit=${limit}`),
 
   // 调试:正文试抓(仅后端 DEBUG 模式可用)
   hotlist: (date?: string, limit = 15) =>

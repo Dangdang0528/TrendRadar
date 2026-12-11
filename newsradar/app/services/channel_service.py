@@ -82,117 +82,123 @@ async def get_decrypted_channel(
     return ch, decrypt_credential(ch.credential_encrypted)
 
 
+# 各渠道凭证必填项(缺失时给出明确提示,避免下游 KeyError)
+_REQUIRED_CRED = {
+    "feishu": ("webhook_url",),
+    "telegram": ("bot_token", "chat_id"),
+    "webhook": ("url",),
+    "email": ("to_email",),
+}
+
+
+def _missing_cred(channel: str, cred: dict[str, Any]) -> list[str]:
+    return [k for k in _REQUIRED_CRED.get(channel, ()) if not cred.get(k)]
+
+
 async def test_channel(
     db: AsyncSession, user_id: int, channel_id: int,
 ) -> dict[str, Any]:
-    """发送一条测试消息,返回结果
+    """按渠道设置执行一次真实投递
 
-    复用 trendradar 的 senders:
-    - feishu: send_to_feishu(webhook_url, ...)
-    - email:  走全局 SMTP 配置或渠道自带 smtp_user/pass
+    与正式推送走同一条链路(render → dispatcher),但只发这一个渠道、
+    并绕开 channel_filter。数据取最近一次已抓取的热榜,不重新抓取。
     """
+    from dataclasses import replace
+
+    from app.adapters import pipeline_runner as pr
+    from app.adapters.delivery import deliver_report_for_user, record_delivery
+    from app.adapters.config_provider import UserChannelSpec
+
+    test_at = datetime.now(timezone.utc)
     pair = await get_decrypted_channel(db, user_id, channel_id)
     if not pair:
-        return {"success": False, "message": "渠道不存在", "sent_at": datetime.now(timezone.utc)}
+        return {"success": False, "message": "渠道不存在", "sent_at": test_at}
     ch, cred = pair
-    sent_at = datetime.now(timezone.utc)
 
-    try:
-        if ch.channel == "feishu":
-            return await _test_feishu(cred, sent_at)
-        elif ch.channel == "email":
-            return await _test_email(cred, sent_at)
-        elif ch.channel == "telegram":
-            return await _test_telegram(cred, sent_at)
-        elif ch.channel == "webhook":
-            return await _test_webhook(cred, sent_at)
-        else:
-            return {"success": False, "message": f"暂不支持 {ch.channel} 渠道测试",
-                    "sent_at": sent_at}
-    except Exception as e:
-        return {"success": False, "message": f"{type(e).__name__}: {e}", "sent_at": sent_at}
+    missing = _missing_cred(ch.channel, cred)
+    if missing:
+        msg = f"凭证不完整,缺少 {', '.join(missing)}"
+        await record_delivery(
+            db, user_id=user_id, channel=ch.channel, channel_id=ch.id,
+            trigger="test", status="failed", detail=msg,
+        )
+        return {"success": False, "message": msg, "sent_at": test_at}
 
+    user = await pr._load_user_ctx(user_id, db)
+    if not user:
+        return {"success": False, "message": "用户不存在", "sent_at": test_at}
 
-async def _test_feishu(cred: dict, sent_at: datetime) -> dict:
-    """飞书测试:发送一张简单卡片"""
-    import requests
-
-    webhook_url = cred["webhook_url"]
-    payload = {
-        "msg_type": "interactive",
-        "card": {
-            "elements": [
-                {"tag": "div", "text": {
-                    "content": "NewsRadar 测试卡片 ✓\n该渠道工作正常。",
-                    "tag": "lark_md",
-                }},
-            ],
-            "header": {
-                "title": {"content": "NewsRadar 测试", "tag": "plain_text"},
-                "template": "blue",
-            },
-        },
-    }
-    resp = requests.post(webhook_url, json=payload, timeout=10)
-    if resp.status_code != 200:
-        return {"success": False, "message": f"HTTP {resp.status_code}: {resp.text[:200]}",
-                "sent_at": sent_at}
-    data = resp.json()
-    if data.get("code", 0) != 0 and data.get("StatusCode", 0) != 0:
-        return {"success": False, "message": f"飞书返回: {data}", "sent_at": sent_at}
-    return {"success": True, "message": "飞书测试卡片已送达", "sent_at": sent_at}
-
-
-async def _test_email(cred: dict, sent_at: datetime) -> dict:
-    """邮件测试:MVP 阶段简化,使用全局 SMTP"""
-    import smtplib
-    from email.mime.multipart import MIMEMultipart
-    from email.mime.text import MIMEText
-
-    from app.config import get_settings
-    settings = get_settings()
-    if not settings.SMTP_HOST or not settings.SMTP_USER:
-        return {"success": False, "message": "未配置全局 SMTP(SMTP_HOST/SMTP_USER)",
-                "sent_at": sent_at}
-
-    to_email = cred["to_email"]
-    msg = MIMEMultipart("alternative")
-    msg["Subject"] = "NewsRadar 测试邮件"
-    msg["From"] = settings.SMTP_FROM or settings.SMTP_USER
-    msg["To"] = to_email
-    msg.attach(MIMEText("NewsRadar 渠道测试 ✓\n该邮箱可正常接收推送。", "plain", "utf-8"))
-
-    try:
-        with smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, timeout=10) as s:
-            s.login(settings.SMTP_USER, settings.SMTP_PASSWORD or "")
-            s.sendmail(msg["From"], [to_email], msg.as_string())
-        return {"success": True, "message": f"测试邮件已发送到 {to_email}",
-                "sent_at": sent_at}
-    except Exception as e:
-        return {"success": False, "message": f"SMTP 错误: {e}", "sent_at": sent_at}
-
-
-async def _test_telegram(cred: dict, sent_at: datetime) -> dict:
-    import requests
-    token, chat_id = cred["bot_token"], cred["chat_id"]
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    resp = requests.post(url, json={
-        "chat_id": chat_id,
-        "text": "NewsRadar 渠道测试 ✓",
-    }, timeout=10)
-    if resp.status_code != 200:
-        return {"success": False, "message": f"HTTP {resp.status_code}: {resp.text[:200]}",
-                "sent_at": sent_at}
-    return {"success": True, "message": "Telegram 测试消息已送达", "sent_at": sent_at}
-
-
-async def _test_webhook(cred: dict, sent_at: datetime) -> dict:
-    import requests
-    resp = requests.request(
-        method=cred.get("method", "POST"),
-        url=cred["url"],
-        json={"test": True, "source": "newsradar"},
-        timeout=10,
+    # 只保留目标渠道,并绕开 channel_filter(测试就要测这一个);
+    # report_mode 强制 current:incremental 只报"相比上批次新增"的条目,
+    # 刚抓完再读会得到空集,测试会误报"无匹配内容"。
+    spec = next((c for c in user.channels if c.id == ch.id), None) or UserChannelSpec(
+        channel=ch.channel, label=ch.label, credential=cred, id=ch.id,
     )
-    return {"success": resp.status_code < 400,
-            "message": f"HTTP {resp.status_code}", "sent_at": sent_at}
+    target = replace(
+        user,
+        channels=[spec],
+        schedule=replace(
+            user.schedule, channel_filter=None, report_mode="current",
+        ),
+    )
+
+    outcome = await pr.load_latest_stats_for_user(target)
+    if not outcome.stats:
+        msg = "暂无已抓取的热榜数据,请先在「订阅」页点「立即抓取」"
+        await record_delivery(
+            db, user_id=user_id, channel=ch.channel, channel_id=ch.id,
+            trigger="test", status="skipped", detail=msg,
+        )
+        return {"success": False, "message": msg, "sent_at": test_at}
+
+    try:
+        result = await deliver_report_for_user(
+            target, outcome.stats, outcome.rss_stats, db=db, trigger="test",
+        )
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        await record_delivery(
+            db, user_id=user_id, channel=ch.channel, channel_id=ch.id,
+            trigger="test", status="failed", detail=msg, error=str(e),
+        )
+        return {"success": False, "message": f"投递异常: {msg}", "sent_at": test_at}
+
+    if result.get("skipped"):
+        reason = result.get("reason") or "已跳过"
+        await record_delivery(
+            db, user_id=user_id, channel=ch.channel, channel_id=ch.id,
+            trigger="test", status="skipped", detail=reason,
+        )
+        return {"success": False, "message": f"未发送:{reason}", "sent_at": test_at}
+
+    results = result.get("results") or {}
+    ok = bool(results) and all(results.values())
+    items = int(result.get("items") or 0)
+    if ok:
+        msg = f"已投递 {items} 条到 {ch.channel}"
+    else:
+        msg = f"{ch.channel} 投递失败(已记录到投递记录)"
+    return {
+        "success": ok,
+        "message": msg,
+        "sent_at": test_at,
+        "items": items,
+        "report_type": result.get("report_type"),
+    }
+
+
+async def list_deliveries(
+    db: AsyncSession, user_id: int, limit: int = 50, channel: str | None = None,
+) -> list[Any]:
+    """投递记录(按时间倒序)"""
+    from app.models.notification_log import NotificationLog
+
+    stmt = (
+        select(NotificationLog)
+        .where(NotificationLog.user_id == user_id)
+        .order_by(NotificationLog.sent_at.desc(), NotificationLog.id.desc())
+        .limit(limit)
+    )
+    if channel:
+        stmt = stmt.where(NotificationLog.channel == channel)
+    return list((await db.execute(stmt)).scalars().all())

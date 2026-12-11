@@ -30,6 +30,7 @@ class UserChannelSpec:
     channel: str  # feishu / email / ...
     label: str | None
     credential: dict[str, Any]  # 已解密的明文凭证
+    id: int | None = None  # delivery_channels.id(写投递记录时用)
 
 
 @dataclass

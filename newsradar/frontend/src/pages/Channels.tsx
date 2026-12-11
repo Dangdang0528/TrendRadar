@@ -92,11 +92,14 @@ export default function Channels() {
   async function test(ch: Channel) {
     setErr('')
     setOk('')
+    setBusy(true)
     try {
       const r = await api.testChannel(ch.id)
       r.success ? setOk(`测试成功:${r.message}`) : setErr(`测试失败:${r.message}`)
     } catch (ex) {
       setErr(ex instanceof ApiError ? ex.message : '测试失败')
+    } finally {
+      setBusy(false)
     }
   }
 

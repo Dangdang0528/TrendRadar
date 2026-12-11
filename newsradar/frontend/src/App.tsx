@@ -4,6 +4,7 @@ import { useAuth } from './auth'
 import { Layout } from './components/Layout'
 import Channels from './pages/Channels'
 import Dashboard from './pages/Dashboard'
+import Deliveries from './pages/Deliveries'
 import ExtractPreview from './pages/ExtractPreview'
 import Login from './pages/Login'
 import Register from './pages/Register'
@@ -31,6 +32,7 @@ export function App() {
         <Route path="subscriptions" element={<Subscriptions />} />
         <Route path="schedule" element={<SchedulePage />} />
         <Route path="channels" element={<Channels />} />
+        <Route path="deliveries" element={<Deliveries />} />
         <Route path="usage" element={<Usage />} />
         <Route path="extract" element={<ExtractPreview />} />
       </Route>

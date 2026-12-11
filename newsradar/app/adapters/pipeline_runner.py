@@ -130,6 +130,7 @@ async def _load_user_ctx(user_id: int, db: AsyncSession) -> UserCtx | None:
             channel=c.channel,
             label=c.label,
             credential=decrypt_credential(c.credential_encrypted),
+            id=c.id,
         )
         for c in chans
     ]
@@ -400,6 +401,61 @@ async def crawl_and_filter_for_user(user: UserCtx) -> CrawlOutcome:
     os.chdir(work_dir)
     try:
         return await asyncio.to_thread(_crawl_sync, user)
+    finally:
+        os.chdir(prev_cwd)
+
+
+def _load_latest_sync(user: UserCtx) -> CrawlOutcome:
+    """只读取当天已落库的数据并做关键词筛选,不发起任何抓取"""
+    from trendradar.__main__ import NewsAnalyzer
+    from trendradar.core import load_config
+
+    settings = get_settings()
+    config_path = os.path.join(settings.TRENDRADAR_WORK_DIR, "config", "config.yaml")
+    cfg = _merge_crawl_config(load_config(config_path), user)
+
+    analyzer = NewsAnalyzer(cfg)
+    freq_file = _write_user_frequency_file(user)
+    analyzer.frequency_file = freq_file
+
+    try:
+        stats: list[dict] = []
+        analysis = analyzer._load_analysis_data(quiet=True)
+        if analysis:
+            (
+                all_results,
+                id_to_name,
+                title_info,
+                new_titles,
+                word_groups,
+                filter_words,
+                global_filters,
+            ) = analysis
+            stats, _total = analyzer.ctx.count_frequency(
+                all_results,
+                word_groups,
+                filter_words,
+                id_to_name,
+                title_info,
+                new_titles,
+                mode=user.schedule.report_mode,
+                global_filters=global_filters,
+                quiet=True,
+            )
+        return CrawlOutcome(stats=stats, rss_stats=[], platforms=[], failed=[], fetched=0)
+    finally:
+        if os.path.exists(freq_file):
+            os.remove(freq_file)
+        analyzer.ctx.cleanup()
+
+
+async def load_latest_stats_for_user(user: UserCtx) -> CrawlOutcome:
+    """读取最近一次抓取的数据并按用户关键词筛选(供渠道测试等"不重抓"场景)"""
+    settings = get_settings()
+    prev_cwd = os.getcwd()
+    os.chdir(settings.TRENDRADAR_WORK_DIR)
+    try:
+        return await asyncio.to_thread(_load_latest_sync, user)
     finally:
         os.chdir(prev_cwd)
 
