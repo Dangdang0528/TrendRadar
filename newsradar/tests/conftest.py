@@ -20,7 +20,10 @@ os.environ["DEBUG"] = "true"
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_TEST_ROOT}/test.db"
 os.environ["TRENDRADAR_WORK_DIR"] = _TEST_ROOT
 os.environ.setdefault("SECRET_KEY", "test-secret-key")
-os.environ.setdefault("CREDENTIAL_ENCRYPTION_KEY", "test-cred-key")
+# 必须是合法的 Fernet key:非法 key 现在会直接报错(T02),不再静默派生
+os.environ.setdefault(
+    "CREDENTIAL_ENCRYPTION_KEY", "uUyXkoUCn2tTJsLvtMR2T_P4cYAYYOwLJqP6eR_Wyho="
+)
 os.environ.pop("AI_API_KEY", None)  # 默认让 AI 步骤处于关闭态,由用例按需开启
 
 from app.config import get_settings  # noqa: E402

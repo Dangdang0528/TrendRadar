@@ -1,7 +1,6 @@
 # coding=utf-8
 """凭证加密工具"""
 
-import base64
 import json
 from typing import Any
 
@@ -11,17 +10,22 @@ from app.config import get_settings
 
 
 def _get_fernet() -> Fernet:
+    """构造 Fernet 实例
+
+    CREDENTIAL_ENCRYPTION_KEY 必须是合法的 32 字节 base64 key。
+    非法时直接失败,不做任何"兜底派生"——兜底会让配置错误被静默掩盖,
+    且派生出的 key 可从源码推出,等于没有加密。
+    """
     settings = get_settings()
     raw = settings.CREDENTIAL_ENCRYPTION_KEY
-    # Fernet 要求 32 字节 base64 key;开发期用户给的可能不是规范 base64,这里兜底
     try:
         return Fernet(raw.encode() if isinstance(raw, str) else raw)
-    except (ValueError, Exception):
-        # 兜底:用 hash 出一个稳定 key(仅开发期)
-        import hashlib
-
-        digest = hashlib.sha256(raw.encode()).digest()
-        return Fernet(base64.urlsafe_b64encode(digest))
+    except (ValueError, TypeError) as e:
+        raise RuntimeError(
+            "CREDENTIAL_ENCRYPTION_KEY 非法:必须是 32 字节 urlsafe-base64 字符串。"
+            "生成方式:python -c \"from cryptography.fernet import Fernet;"
+            "print(Fernet.generate_key().decode())\""
+        ) from e
 
 
 def encrypt_credential(credential: dict[str, Any]) -> dict[str, Any]:

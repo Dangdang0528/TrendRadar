@@ -4,8 +4,12 @@
 from functools import lru_cache
 from typing import Optional
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 开发期占位密钥(合法 but 公开)。生产必须替换,否则启动即失败。
+DEV_SECRET_KEY = "dev-only-change-me-in-production-please-32bytes+"
+DEV_CREDENTIAL_ENCRYPTION_KEY = "uUyXkoUCn2tTJsLvtMR2T_P4cYAYYOwLJqP6eR_Wyho="
 
 
 class Settings(BaseSettings):
@@ -24,8 +28,8 @@ class Settings(BaseSettings):
     # === 应用 ===
     APP_NAME: str = "NewsRadar"
     APP_ENV: str = Field(default="dev", description="dev / prod")
-    DEBUG: bool = True
-    SECRET_KEY: str = "dev-only-change-me-in-production-please-32bytes+"
+    DEBUG: bool = False
+    SECRET_KEY: str = DEV_SECRET_KEY
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24h
 
     # === 数据库 ===
@@ -48,7 +52,7 @@ class Settings(BaseSettings):
     APP_BASE_URL: str = "http://localhost:8000"
 
     # === 凭证加密 ===
-    CREDENTIAL_ENCRYPTION_KEY: str = "dev-only-change-me-32-bytes-base64-or-hex!!"
+    CREDENTIAL_ENCRYPTION_KEY: str = DEV_CREDENTIAL_ENCRYPTION_KEY
 
     # === AI 全局 key(方案 B:per-user 开关,全局一个 key)===
     AI_API_KEY: Optional[str] = None
@@ -76,6 +80,28 @@ class Settings(BaseSettings):
     # === 速率限制 ===
     AI_GLOBAL_RATE_LIMIT_PER_MINUTE: int = 30
     AI_PER_USER_RATE_LIMIT_PER_HOUR: int = 2
+
+    @model_validator(mode="after")
+    def _reject_insecure_defaults_in_prod(self) -> "Settings":
+        """生产环境禁止使用仓库内的开发占位密钥
+
+        这两个默认值写在源码里,任何拿到代码的人都能伪造 JWT / 解密渠道凭证。
+        与其在文档里提醒,不如让配置出错时启动即失败。
+        """
+        if self.APP_ENV != "prod":
+            return self
+        insecure = []
+        if self.SECRET_KEY == DEV_SECRET_KEY:
+            insecure.append("SECRET_KEY")
+        if self.CREDENTIAL_ENCRYPTION_KEY == DEV_CREDENTIAL_ENCRYPTION_KEY:
+            insecure.append("CREDENTIAL_ENCRYPTION_KEY")
+        if insecure:
+            raise ValueError(
+                f"生产环境(APP_ENV=prod)禁止使用默认密钥:{', '.join(insecure)}。"
+                "请用 openssl rand -base64 48 生成 SECRET_KEY,"
+                "用 Fernet.generate_key() 生成 CREDENTIAL_ENCRYPTION_KEY"
+            )
+        return self
 
 
 @lru_cache

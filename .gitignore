@@ -1,0 +1,23 @@
+# Python 构建产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# 运行时产物与本地数据(含凭证/抓取数据,禁止入库)
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+
+# 前端
+node_modules/
+dist/
+
+# 工具缓存
+.ruff_cache/
+.mypy_cache/

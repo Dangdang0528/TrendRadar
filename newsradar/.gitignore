@@ -20,6 +20,12 @@ venv/
 .env.local
 .env.*.local
 
+# 禁止提交本地数据库:含账号口令哈希与(可解密的)渠道凭证
+*.db
+*.db-wal
+*.db-shm
+local.db*
+
 # 测试
 .pytest_cache/
 .coverage

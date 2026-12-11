@@ -8,6 +8,7 @@
 import asyncio
 import glob
 import os
+import re
 import sqlite3
 
 from fastapi import APIRouter, HTTPException, status
@@ -60,8 +61,13 @@ class ExtractResult(BaseModel):
 
 
 def _ensure_debug_enabled() -> None:
-    """非 DEBUG 环境整体隐藏该路由"""
-    if not get_settings().DEBUG:
+    """非 dev+debug 环境整体隐藏该路由
+
+    必须同时满足 DEBUG 与 APP_ENV=dev:仅看 DEBUG 时,生产只设 APP_ENV=prod
+    而漏设 DEBUG=false 会让这些可发起任意出站请求的端点保持开放。
+    """
+    s = get_settings()
+    if not (s.DEBUG and s.APP_ENV == "dev"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not Found")
 
 
@@ -74,14 +80,23 @@ def _news_db_files() -> list[str]:
 
 
 def _news_db_for(date: str | None) -> str | None:
-    """指定日期的热榜库;date 为空时取最近一天"""
+    """指定日期的热榜库;date 为空时取最近一天
+
+    date 来自 query 参数,拼路径会形成路径穿越(如 date=../../x)。
+    这里改为在已有文件清单里做集合匹配,不再拼接路径。
+    """
     files = _news_db_files()
     if not files:
         return None
-    if date:
-        candidate = os.path.join(os.path.dirname(files[-1]), f"{date}.db")
-        return candidate if os.path.exists(candidate) else None
-    return files[-1]
+    if not date:
+        return files[-1]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return None
+    target = f"{date}.db"
+    for path in files:
+        if os.path.basename(path) == target:
+            return path
+    return None
 
 
 @router.get("/hotlist", response_model=HotlistOut)

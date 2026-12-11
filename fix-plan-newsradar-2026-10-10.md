@@ -32,15 +32,15 @@
 
 | ID | 任务 | 级别 | 复杂度 | 状态 |
 |---|---|---|---|---|
-| T01 | 清除并轮换已泄漏凭证 | 🔴 P0 | M | ☐ |
-| T02 | 默认密钥 fail-fast | 🔴 P0 | S | ☐ |
-| T03 | 禁止数据库文件入库 + 密钥扫描钩子 | 🔴 P0 | S | ☐ |
-| T04 | DEBUG 默认关闭 + 调试路由双重门控 | 🟠 P1 | S | ☐ |
+| T01 | 清除并轮换已泄漏凭证 | 🔴 P0 | M | ◐ 代码侧完成，待轮换 |
+| T02 | 默认密钥 fail-fast | 🔴 P0 | S | ☑ |
+| T03 | 禁止数据库文件入库 + 密钥扫描钩子 | 🔴 P0 | S | ☑ |
+| T04 | DEBUG 默认关闭 + 调试路由双重门控 | 🟠 P1 | S | ☑ |
 | T05 | 出站请求统一 SSRF 防护 | 🟠 P1 | M | ☐ |
 | T06 | CORS 白名单化 | 🟠 P1 | S | ☐ |
 | T07 | 登录与 AI 端点限流 | 🟠 P1 | M | ☐ |
 | T08 | JWT 可吊销 + 短期化 | 🟠 P1 | M | ☐ |
-| T09 | 调试接口 date 参数白名单 | 🟠 P1 | S | ☐ |
+| T09 | 调试接口 date 参数白名单 | 🟠 P1 | S | ☑ |
 | T10 | 渠道凭证校验补齐 | 🟠 P1 | S | ☐ |
 | T11 | 错误信息脱敏 | 🟠 P1 | S | ☐ |
 | T12 | 生产启动去 `--reload` | 🟠 P1 | S | ☐ |
@@ -707,3 +707,49 @@ RUN npm run build
 ---
 
 **说明**：本清单中的所有文件路径与行号均来自 `code-review-newsradar-2026-10-10.md` 的取证结果，可直接对照定位。任务勾选状态建议由负责人在实施时维护「第 1 节进度看板」。
+
+---
+
+## 9. 实施记录
+
+### 9.1 环境搭建阶段发现的新问题（原报告未覆盖）
+
+在干净环境重建依赖时暴露了三个**阻断性**问题，均属 T24 范围，但严重程度高于原判断（`pip install -e ".[dev]"` 必然失败）：
+
+| 编号 | 问题 | 证据（实测） | 影响 | 修复方向 |
+|---|---|---|---|---|
+| **N1** | `psycopg[binary]==3.2.9` 在 PyPI **不存在**（`psycopg-binary` 可用最低 3.2.10） | `ERROR: Could not find a version that satisfies the requirement psycopg-binary==3.2.9 (from versions: 3.2.10, 3.2.11, ...)` | 按 README 执行安装 **100% 失败**，干净环境无法部署 | 改为 `psycopg[binary]>=3.2,<4` 或 `==3.2.13`；原报告 A5「版本可疑」至此确认为**事实性错误**，非待确认 |
+| **N2** | `fastapi==0.118.0` 要求 `starlette<0.49`，但 `mcp 1.16.0` → `sse-starlette 3.4.3` 要求 `starlette>=0.49.1`，**约束互斥** | pip 解析产出 `starlette 1.3.1`（与 fastapi 不兼容）；需手动锁定 `sse-starlette==3.0.2 + starlette==0.48.0` 才可运行 | 裸 pip 安装必然装出不可运行的组合；`uv.lock` 与 `pyproject` 声明的解析策略不一致 | 在 `pyproject.toml` 显式 pin `starlette<0.49` 与 `sse-starlette<3.1`，或升级 fastapi 到支持 starlette 1.x 的版本 |
+| **N3** | `pydantic==2.11.7` 在 **Python 3.14** 无预编译轮子（需 Rust 编译 pydantic-core 2.33.2） | `UvNotFound / Rust 编译失败`；改用 3.12.15 后正常 | `requires-python >=3.12,<4.0` 声明过宽：3.14 在声明范围内但装不上 | 收窄为 `>=3.12,<3.14`，或在文档中明确「仅验证 3.12/3.13」 |
+
+**对原报告的修正**：§3.7 与 A1 中「`uv.lock` 与 `poetry.lock` 双锁文件冲突」的表述**不准确**。实际为：`/workspace/uv.lock` 是**上游 trendradar** 的锁，`/workspace/newsradar/poetry.lock` 是 **newsradar** 的锁，二者属不同子系统。真正的问题是：newsradar 的 `pyproject.toml` 使用 setuptools 构建且依赖声明为浮动（`trendradar` 无版本约束），与 `poetry.lock` 的解析结果**不匹配**，导致锁文件实际失效。
+
+### 9.2 新闻获取功能验证结果（2026-12-11）
+
+| 验证项 | 方法 | 结果 |
+|---|---|---|
+| 热榜抓取 | `crawl_and_filter_for_user` 真实执行 | **PASS**：11/11 平台成功，254 条，耗时 37.3s |
+| 数据落库 | 校验 `output/news/2026-12-11.db` | **PASS**：254 条 / 11 平台 / 254 条带 url / `last_crawl_time` 已写入 |
+| 正文抓取 | `ContentExtractor.get_many(force=True)` 取 4 条真实链接 | **PASS（部分）**：财联社 800 字、凤凰网 267 字成功；抖音 16 字、百度为搜索页 → 属站点 JS 渲染限制，非代码缺陷 |
+| 回归测试 | `pytest tests/ -q` | **PASS**：56 passed |
+
+> 说明：系统日期为 `2026-12-11`，因此新库落在该日期文件；此前 `2026-10-10.db` 为上一轮验证产物。
+
+### 9.3 Batch A 完成情况
+
+| 任务 | 状态 | 实际改动 | 验收结果 |
+|---|---|---|---|
+| **T01** | ✅ 部分完成（凭证轮换待业务方） | `git rm --cached newsradar/local.db`（保留工作区文件）；`.gitignore` 增补 `*.db` 等 | `git ls-files \| grep '^newsradar/.*\.db$'` 为空；`git check-ignore -v newsradar/local.db` 命中第 27 行 |
+| **T02** | ✅ 完成 | `crypto.py` 移除静默派生，非法 key 抛 `RuntimeError`；`config.py` 新增 `model_validator` 在生产环境拒绝默认密钥；默认值替换为**合法** dev Fernet key | 生产+默认密钥 → 启动失败；非法 key → `RuntimeError`；dev 加解密往返一致；生产+强密钥正常启动 |
+| **T03** | ✅ 完成 | `newsradar/.gitignore`（db 类）、新增 `newsradar/.pre-commit-config.yaml`（gitleaks/ruff/private-key）、新增根 `/workspace/.gitignore`（`__pycache__`/`*.pyc`/`*.db`/`node_modules`） | 钩子配置就位（需 `pre-commit install` 生效） |
+| **T04**（提前） | ✅ 完成 | `config.py` 的 `DEBUG` 默认改 `False`；`debug.py:_ensure_debug_enabled()` 改为 `DEBUG and APP_ENV=="dev"` | 门控矩阵 4/4 PASS：dev+true→200，其余三例→404 |
+| **T09**（提前） | ✅ 完成 | `debug.py:_news_db_for()` 改为清单集合匹配 + `\d{4}-\d{2}-\d{2}` 正则 | 穿越 `../../../etc/hosts` → 404；非法日期 → 404；正常日期 → 命中 |
+
+**附带修正**：`tests/conftest.py` 的 `CREDENTIAL_ENCRYPTION_KEY` 原为 `test-cred-key`（非法值，靠旧代码静默派生才通过）。T02 落地后暴露出来，已改为合法 Fernet key —— 这本身即「静默兜底掩盖配置错误」的实证。
+
+**遗留（需人工）**：
+- [ ] 飞书机器人 webhook 轮换（T01 第 4 步）—— 需业务方在群后台操作
+- [ ] `output/news/*.db` 共 9 个文件仍被 git 跟踪 —— 待 D6 决策
+- [ ] 52 个 `__pycache__/*.pyc` 仍被 git 跟踪 —— 建 `.gitignore` 后需 `git rm -r --cached` 才能止住噪音
+- [ ] ruff 报 3 个**既有**未使用导入（`auth.py` JSONResponse、`notification_log.py` Boolean、`test_deep_summary.py` 模块别名），与本次改动无关，未处理
+
