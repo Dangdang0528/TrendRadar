@@ -58,18 +58,37 @@ async function request<T>(
     if (t) headers['Authorization'] = `Bearer ${t}`
   }
 
-  const res = await fetch(BASE + path, {
-    method: opts.method ?? 'GET',
-    headers,
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-  })
+  let res: Response
+  try {
+    res = await fetch(BASE + path, {
+      method: opts.method ?? 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    })
+  } catch {
+    // fetch 只在网络层失败时抛 TypeError(后端未启动/断网/被代理拦截)。
+    // 这里必须包成 ApiError,否则调用方会退化成「创建失败」之类的泛化文案,
+    // 让人误以为是参数或业务校验问题。
+    throw new ApiError(0, '无法连接后端服务,请确认服务已启动(./run-dev.sh)')
+  }
 
   if (res.status === 204) return undefined as T
 
   const text = await res.text()
-  const data = text ? JSON.parse(text) : null
+  let data: unknown = null
+  if (text) {
+    try {
+      data = JSON.parse(text)
+    } catch {
+      // 后端返回了非 JSON(常见于代理/网关拦截页,如 403/502 HTML)
+      throw new ApiError(res.status, `服务返回了非预期响应 (${res.status}),请检查代理或网关配置`)
+    }
+  }
   if (!res.ok) {
-    const msg = data && 'detail' in data ? formatDetail(data.detail) : `请求失败 (${res.status})`
+    const msg =
+      data && typeof data === 'object' && 'detail' in data
+        ? formatDetail((data as { detail: unknown }).detail)
+        : `请求失败 (${res.status})`
     throw new ApiError(res.status, msg)
   }
   return data as T
