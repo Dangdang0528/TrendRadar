@@ -11,6 +11,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
+from app.db_types import bigint_pk
+
 # revision identifiers, used by Alembic.
 revision: str = "0003_article_content_cache"
 down_revision: str | None = "0002_subscriptions_channels"
@@ -21,7 +23,7 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     op.create_table(
         "article_contents",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", bigint_pk(), autoincrement=True, nullable=False),
         sa.Column("url", sa.Text(), nullable=False),
         sa.Column("content", sa.Text(), nullable=True),
         sa.Column("domain", sa.String(length=255), nullable=True),

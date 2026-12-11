@@ -31,6 +31,19 @@ if not settings.DATABASE_URL.startswith("sqlite"):
 
 engine = create_async_engine(settings.DATABASE_URL, **_engine_kwargs)
 
+# SQLite 默认 foreign_keys=OFF,导致 ondelete=CASCADE/SET NULL 形同虚设
+# (删用户不级联、删渠道后投递记录仍指向已删 id)。逐个连接开启。
+if settings.DATABASE_URL.startswith("sqlite"):
+    from sqlalchemy import event
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_enable_foreign_keys(dbapi_connection, _record) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
+
 AsyncSessionLocal = async_sessionmaker(
     bind=engine,
     class_=AsyncSession,

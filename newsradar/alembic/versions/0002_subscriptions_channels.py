@@ -11,6 +11,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
+from app.db_types import bigint_pk
+
 # revision identifiers, used by Alembic.
 revision: str = "0002_subscriptions_channels"
 down_revision: str | None = "0001_baseline_users"
@@ -22,7 +24,7 @@ def upgrade() -> None:
     # subscriptions
     op.create_table(
         "subscriptions",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", bigint_pk(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.BigInteger(), nullable=False),
         sa.Column("type", sa.String(length=16), nullable=False),
         sa.Column("target", sa.Text(), nullable=False),
@@ -42,7 +44,7 @@ def upgrade() -> None:
     # delivery_channels
     op.create_table(
         "delivery_channels",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", bigint_pk(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.BigInteger(), nullable=False),
         sa.Column("channel", sa.String(length=16), nullable=False),
         sa.Column("label", sa.String(length=64), nullable=True),
@@ -79,7 +81,7 @@ def upgrade() -> None:
     # notification_logs
     op.create_table(
         "notification_logs",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", bigint_pk(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.BigInteger(), nullable=False),
         sa.Column("channel", sa.String(length=16), nullable=False),
         sa.Column("report_date", sa.Date(), nullable=False),
@@ -97,7 +99,7 @@ def upgrade() -> None:
     # ai_usage
     op.create_table(
         "ai_usage",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", bigint_pk(), autoincrement=True, nullable=False),
         sa.Column("user_id", sa.BigInteger(), nullable=False),
         sa.Column("model", sa.String(length=64), nullable=True),
         sa.Column("prompt_tokens", sa.Integer(), nullable=True),
