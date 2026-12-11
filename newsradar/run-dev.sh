@@ -26,6 +26,7 @@ PY_PINS=(
   "pydantic==2.11.7" "pydantic-settings==2.10.1" "email-validator==2.3.0"
   "python-jose[cryptography]==3.5.0" "passlib[bcrypt]==1.7.4" "bcrypt==4.0.1"
   "cryptography==43.0.3" "trafilatura==2.0.0" "arq==0.26.1" "redis==5.2.1"
+  "croniter==6.0.0"
   "aiosmtplib>=2.0" "pytest==8.4.1" "httpx==0.28.1" "ruff==0.13.0" "aiosqlite==0.21.0"
 )
 
@@ -119,6 +120,9 @@ TRENDRADAR_WORK_DIR="$WORK_DIR" \
 export APP_ENV=dev DEBUG=true
 export DATABASE_URL="sqlite+aiosqlite:///./local.db"
 export TRENDRADAR_WORK_DIR="$WORK_DIR"
+# 本机通常没有 Redis:用进程内调度器代替 arq worker,
+# 保证「到点自动推送」在本地也能跑通。生产由 worker 容器负责。
+export DEV_INLINE_SCHEDULER=1
 
 if [ "${1:-}" = "fg" ]; then
   echo "前台启动 http://localhost:$PORT  (Ctrl-C 退出)"

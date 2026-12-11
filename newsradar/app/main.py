@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api import auth, channels, debug, health, schedule, subscriptions
 from app.config import get_settings
 from app.db import Base, engine
+from app.dev_scheduler import start_inline_scheduler, stop_inline_scheduler
 
 settings = get_settings()
 
@@ -33,7 +34,15 @@ async def lifespan(app: FastAPI):
     if settings.APP_ENV == "dev" and settings.DEBUG:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+
+    # 本地没有 Redis 时,由进程内调度器代替 arq worker(生产保持关闭)
+    if settings.DEV_INLINE_SCHEDULER:
+        await start_inline_scheduler()
+
     yield
+
+    if settings.DEV_INLINE_SCHEDULER:
+        await stop_inline_scheduler()
     await engine.dispose()
 
 

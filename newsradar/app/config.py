@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     # 错过多久之内仍补跑一次。worker 停了一整天再启动时,
     # 超过该窗口的调度不再补跑,避免一上线就集中轰炸用户。
     SCHEDULE_CATCHUP_SECONDS: int = 3600
+    # 仅本地开发:没有 Redis 时在 API 进程内跑 tick(见 app/dev_scheduler.py)。
+    # 生产必须为 false,由 worker 容器负责调度。
+    DEV_INLINE_SCHEDULER: bool = False
 
     # === 邮件(注册激活) ===
     SMTP_HOST: Optional[str] = None
