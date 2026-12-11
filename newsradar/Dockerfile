@@ -1,5 +1,14 @@
 # NewsRadar Dockerfile
-# 阶段 0:基础镜像
+# 阶段 0:前端构建(产出 dist,供 FastAPI 托管 SPA)
+# 注意:不在这里 build,镜像里就没有 frontend/dist,/ 只会返回 JSON 提示
+FROM node:20-slim AS web
+WORKDIR /src
+COPY newsradar/frontend/package.json newsradar/frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY newsradar/frontend/ ./
+RUN npm run build
+
+# 阶段 1:运行镜像
 FROM python:3.12-slim AS base
 
 ENV PYTHONUNBUFFERED=1 \
@@ -33,6 +42,8 @@ COPY newsradar/pyproject.toml newsradar/README.md /app/newsradar/
 COPY newsradar/app/ /app/newsradar/app/
 COPY newsradar/alembic.ini /app/newsradar/alembic.ini
 COPY newsradar/alembic/ /app/newsradar/alembic/
+# 前端产物:来自阶段 0(app/main.py 检测到该目录才会挂载 SPA)
+COPY --from=web /src/dist /app/newsradar/frontend/dist
 
 WORKDIR /app/newsradar
 
@@ -44,4 +55,5 @@ ENV PYTHONPATH=/app/newsradar:/app/vendor
 EXPOSE 8000
 
 # 默认启动 API;worker 用同样镜像、不同 entrypoint
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+# 生产不开 --reload(文件监听会浪费 CPU,且异常重启会掩盖状态问题)
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

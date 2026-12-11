@@ -2,6 +2,11 @@
 .gitignore
 *.md
 README.md
+# Dockerfile 要 COPY newsradar/README.md,显式保留
+!newsradar/README.md
+
+# Dockerfile 要 COPY version(上游读取版本号),不能忽略
+# version
 
 output/
 
@@ -12,6 +17,17 @@ __pycache__/
 .Python
 *.so
 .pytest_cache/
+
+# 本地虚拟环境与依赖目录:体积大且与容器架构可能不一致
+.venv/
+venv/
+**/node_modules/
+newsradar/frontend/dist/
+
+# 本地数据库(含凭证/抓取数据)
+*.db
+*.db-wal
+*.db-shm
 
 .vscode/
 .idea/
@@ -29,7 +45,6 @@ _image/
 .github/
 
 *.log
-.env.local
-.env.*.local
-version
-index.html
+.env
+.env.*
+!newsradar/.env.example

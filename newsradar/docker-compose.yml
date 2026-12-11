@@ -1,15 +1,13 @@
-# coding=utf-8
-"""NewsRadar Docker Compose
-
-启动方式(在 /workspace 目录执行,build context 是 /workspace):
-  docker compose -f newsradar/docker-compose.yml up --build
-
-服务:
-  - api:    FastAPI 应用 (端口 8000)
-  - worker: Arq worker (后续阶段启用)
-  - db:     PostgreSQL 16
-  - redis:  Redis 7
-"""
+# NewsRadar Docker Compose
+#
+# 启动方式(在父目录执行,build context 是父目录):
+#   docker compose -f newsradar/docker-compose.yml up --build
+#
+# 服务:
+#   - api:    FastAPI 应用 (端口 8000)
+#   - worker: Arq worker (后续阶段启用)
+#   - db:     PostgreSQL 16
+#   - redis:  Redis 7
 services:
   api:
     build:
@@ -23,16 +21,19 @@ services:
       - REDIS_URL=redis://redis:6379/0
     ports:
       - "8000:8000"
+    volumes:
+      # 抓取结果落在 TRENDRADAR_WORK_DIR/output,不挂卷则重建镜像即丢历史数据
+      - newsradar_output:/app/vendor/output
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_started
     restart: unless-stopped
-    # 自动跑迁移再启动
+    # 自动跑迁移再启动(生产不开 --reload)
     command: >
       sh -c "alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
 
   worker:
     build:
@@ -84,3 +85,4 @@ services:
 volumes:
   newsradar_pgdata:
   newsradar_redisdata:
+  newsradar_output:

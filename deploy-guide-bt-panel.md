@@ -19,55 +19,42 @@
 
 ---
 
-## 1. 部署前必须修掉的 3 个阻断项
+## 1. 部署前检查项（本仓库已全部修复，勿回退）
 
-按当前仓库代码，`docker build` 会**直接失败**；即使构建成功，页面也打不开。上线前务必先处理：
+排查中发现 **5 个**会导致部署失败的阻断项，仓库里已修好。如果你部署的是旧版本或其它分支，按此对照处理。
 
 ### 1.1 依赖版本解析失败（构建必挂）
 
-`newsradar/pyproject.toml` 里 `psycopg[binary]==3.2.9` **在 PyPI 不存在**（最低 3.2.10），`pip install -e .` 会报 `No matching distribution found`。
+已修复：`psycopg[binary]` 由不存在的 `3.2.9` 改为 `3.2.13`，并显式钉住 `starlette==0.48.0` 与 `sse-starlette==3.0.2`。
 
-```diff
-- "psycopg[binary]==3.2.9",
-+ "psycopg[binary]==3.2.13",
-```
-
-同时 `fastapi==0.118.0` 要求 `starlette<0.49`，而上游 `mcp` 会拉 `sse-starlette 3.4.x`（要求 `starlette>=0.49.1`），两者互斥。必须显式钉住：
-
-```diff
-+ "starlette==0.48.0",
-+ "sse-starlette==3.0.2",
-```
+| 原值 | 问题 |
+|---|---|
+| `psycopg[binary]==3.2.9` | PyPI 不存在该版本（最低 3.2.10），`pip install` 直接报 `No matching distribution found` |
+| 未钉 `starlette` / `sse-starlette` | `fastapi 0.118` 要求 `starlette<0.49`，上游 `mcp` 默认拉 `sse-starlette 3.4.x`（要求 `starlette>=0.49.1`），二者互斥 |
 
 ### 1.2 镜像里没有前端产物（页面 404）
 
-`Dockerfile` 只 COPY 了 `app/`、`alembic/`、`pyproject.toml`，**没有 `frontend/dist`**。而 `app/main.py` 只有在检测到 `frontend/dist` 时才挂载 SPA，否则 `/` 返回一段 JSON 提示。
+已修复：`Dockerfile` 增加 `node:20-slim` 构建阶段，并把 `dist` 复制进运行镜像。
 
-在 `Dockerfile` 里加多阶段构建：
-
-```dockerfile
-# 放在文件最前面
-FROM node:20-slim AS web
-WORKDIR /src
-COPY newsradar/frontend/package.json newsradar/frontend/package-lock.json ./
-RUN npm ci --no-audit --no-fund
-COPY newsradar/frontend/ ./
-RUN npm run build
-
-# 放到 newsradar 自身 COPY 之后
-COPY --from=web /src/dist /app/newsradar/frontend/dist
-```
+否则 `app/main.py` 检测不到 `frontend/dist`，只挂 API 不挂 SPA，访问 `/` 会返回一段 JSON 提示。
 
 ### 1.3 生产启动带 `--reload`
 
-`Dockerfile` 的 `CMD` 与 `docker-compose.yml` 的 `command` 都带 `--reload`。生产环境应去掉：
+已修复：`Dockerfile` 的 `CMD` 与 `docker-compose.yml` 的 `command` 均改为 `--workers 1`。
 
-```diff
-- uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-+ uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
-```
+### 1.4 `docker-compose.yml` 不是合法 YAML（解析即失败）
 
-> 注：`--workers >1` 时，应用内有进程内状态（抓取锁/状态），多进程会各算各的。单用户压测没问题，但更稳妥的写法是先 `--workers 1` 配合外部多实例，或等 §7 的 worker 落地后再横向扩。
+已修复：原文件以 Python 风格的 `"""..."""` 文档字符串开头，`docker compose` 解析时报
+`yaml: line 2: could not find expected ':'`，**连容器都起不来**。已改为 `#` 注释。
+
+### 1.5 `.dockerignore` 与 `Dockerfile` 冲突
+
+已修复，两处：
+
+| 问题 | 后果 |
+|---|---|
+| `.dockerignore` 里有 `version`，而 Dockerfile 要 `COPY version` | 源文件被忽略，构建报 `not found` |
+| 未排除 `.venv/`、`node_modules/` | 构建上下文约 **530 MB**（本机实测 `.venv` 457 MB + `node_modules` 72 MB），构建极慢；且宿主 `node_modules` 会覆盖容器内刚装好的依赖，可能架构不匹配 |
 
 ---
 
@@ -398,12 +385,28 @@ $C up --build -d
 
 ---
 
+## 附：本次修复的验证记录
+
+| 检查 | 方式 | 结果 |
+|---|---|---|
+| 依赖可解析 | 全新 venv 按 Dockerfile 顺序：先 `pip install -e /workspace`（上游），再 `pip install -e newsradar` | 成功；pip 自动把 `starlette 1.3.1 → 0.48.0`、`sse-starlette 3.4.3 → 3.0.2` 降级 |
+| 依赖组合可用 | 该 venv 内 import 应用 | starlette / sse-starlette / fastapi 均正常 |
+| `docker-compose.yml` | YAML 解析 + 字段校验 | 通过；`api.command` 无 `--reload`，`volumes` 含 `newsradar_output` |
+| Dockerfile COPY 源 | 逐个检查 12 个源路径 | 全部存在，且不再被 `.dockerignore` 排除 |
+| 后端回归 | `pytest` | 56 passed |
+| 运行态 | 重启后探活 | `/health` 200，`/` 返回 `text/html` |
+
+**未覆盖**：本机无 Docker 守护进程，**未实际执行 `docker build`**。以上为静态与等价环境验证，首次真机构建仍建议留出观察时间（镜像层较大，`pip install -e /app/vendor` 步骤最慢）。
+
+---
+
+## 附：CORS / 限流等上线前建议
+
+见 §11，不阻塞部署，但建议同时处理。
+
+---
+
 ## 附：与 README 现有章节的差异
 
-README「部署 · 宝塔 Linux 面板 + Docker」整体思路正确，但有三处会让人卡住：
+README「部署 · 宝塔 Linux 面板 + Docker」整体思路正确，但缺少 §1 列出的 5 个阻断项，且未提 `output/` 需挂卷（否则重建镜像即丢历史抓取数据）。本攻略已补齐。
 
-1. 未提 `psycopg==3.2.9` 与 `starlette` 的版本问题 → 构建必失败；
-2. 未提镜像缺前端产物 → 部署成功但页面打不开；
-3. 未提 `output/` 需挂卷 → 重建即丢历史数据。
-
-本攻略已把这三处补齐。
