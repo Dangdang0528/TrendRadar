@@ -10,6 +10,7 @@
 """
 
 import asyncio
+import logging
 import os
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -32,6 +33,12 @@ from app.adapters.deep_summary import DeepSummaryResult, run_content_deep_summar
 from app.adapters.delivery import deliver_report_for_user
 from app.config import get_settings
 from app.db import AsyncSessionLocal, db_session
+
+# 抓取阶段需要临时切换进程级工作目录(trendradar 用相对路径读 config/、写 output/),
+# 而 worker 会并发处理多个用户,必须串行化"切目录 + 抓取"这段临界区。
+_CWD_LOCK = asyncio.Lock()
+
+logger = logging.getLogger(__name__)
 
 # ══════════════════════════════════════════════════════════════
 # 阶段 0 验证用(保留)
@@ -397,12 +404,15 @@ async def crawl_and_filter_for_user(user: UserCtx) -> CrawlOutcome:
     """
     settings = get_settings()
     work_dir = settings.TRENDRADAR_WORK_DIR
-    prev_cwd = os.getcwd()
-    os.chdir(work_dir)
-    try:
-        return await asyncio.to_thread(_crawl_sync, user)
-    finally:
-        os.chdir(prev_cwd)
+    # os.chdir 是进程级状态:worker 里多个用户的抓取会并发执行,
+    # 不加锁会互相把对方切到别的工作目录,导致读错 config、写错 output。
+    async with _CWD_LOCK:
+        prev_cwd = os.getcwd()
+        os.chdir(work_dir)
+        try:
+            return await asyncio.to_thread(_crawl_sync, user)
+        finally:
+            os.chdir(prev_cwd)
 
 
 def _load_latest_sync(user: UserCtx) -> CrawlOutcome:
@@ -452,12 +462,13 @@ def _load_latest_sync(user: UserCtx) -> CrawlOutcome:
 async def load_latest_stats_for_user(user: UserCtx) -> CrawlOutcome:
     """读取最近一次抓取的数据并按用户关键词筛选(供渠道测试等"不重抓"场景)"""
     settings = get_settings()
-    prev_cwd = os.getcwd()
-    os.chdir(settings.TRENDRADAR_WORK_DIR)
-    try:
-        return await asyncio.to_thread(_load_latest_sync, user)
-    finally:
-        os.chdir(prev_cwd)
+    async with _CWD_LOCK:
+        prev_cwd = os.getcwd()
+        os.chdir(settings.TRENDRADAR_WORK_DIR)
+        try:
+            return await asyncio.to_thread(_load_latest_sync, user)
+        finally:
+            os.chdir(prev_cwd)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -526,14 +537,26 @@ async def _run_pipeline(
         result["ai_deep_summary"] = ai_result
 
     # 4. 报告渲染 + 多渠道投递
-    delivery = await deliver_report_for_user(user, stats or [], rss_stats, db=db)
-    result["steps"]["delivery"] = {
-        "enabled": delivery["enabled"],
-        "skipped": delivery["skipped"],
-        "reason": delivery["reason"],
-        "report_type": delivery["report_type"],
-        "results": delivery["results"],
-    }
+    # 投递不幂等(重跑会让用户收到重复消息),因此这里不向上抛异常触发重试,
+    # 而是把失败原因收进结果:worker 记日志,单渠道失败已在 notification_logs 留痕。
+    try:
+        delivery = await deliver_report_for_user(user, stats or [], rss_stats, db=db)
+        result["steps"]["delivery"] = {
+            "enabled": delivery["enabled"],
+            "skipped": delivery["skipped"],
+            "reason": delivery["reason"],
+            "report_type": delivery["report_type"],
+            "results": delivery["results"],
+        }
+    except Exception as e:  # noqa: BLE001 - 投递异常需转成结果,避免任务重试造成重复推送
+        logger.exception("用户 %s 投递阶段异常", user_id)
+        result["steps"]["delivery"] = {
+            "enabled": True,
+            "skipped": False,
+            "error": f"{type(e).__name__}: {e}",
+        }
+        result["ok"] = False
+        return result
 
     result["ok"] = True
     return result

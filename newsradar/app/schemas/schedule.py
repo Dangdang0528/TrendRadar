@@ -56,10 +56,15 @@ class ScheduleBase(BaseModel):
     @field_validator("cron_expr")
     @classmethod
     def validate_cron(cls, v: str) -> str:
-        # 简单校验:5 段 cron 表达式
-        parts = v.split()
-        if len(parts) != 5:
-            raise ValueError("cron_expr 必须是 5 段 unix cron(分 时 日 月 周)")
+        # 必须是合法 5 段 cron(分 时 日 月 周)。
+        # 只查段数不够:"99 99 * * *"也能过,但调度器算不出下次时间。
+        from app.services.scheduler import is_valid_cron
+
+        if not is_valid_cron(v):
+            raise ValueError(
+                "cron_expr 必须是合法的 5 段 unix cron(分 时 日 月 周),"
+                f"例如 0 9 * * * 表示每天 9:00;收到:{v!r}"
+            )
         return v
 
 

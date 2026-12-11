@@ -10,12 +10,12 @@
 | 问题 | 结论 |
 |---|---|
 | 能不能部署到宝塔？ | 可以。推荐 **Docker Compose** 方式；也可以原生部署（Python 项目管理器）。 |
-| 部署后能不能**自动采集**新闻？ | ❌ **不能**。定时调度（worker）尚未实现，只有「手动点立即抓取」。 |
-| 部署后能不能**按用户设置自动推送**？ | ❌ **不能**。`cron_expr` / `enabled` / `next_run_at` 三个字段没有任何代码读取。 |
-| 部署后能用什么？ | ✅ 抓取（手动触发）、正文抽取、AI 深度总结、渠道管理、**单渠道真实投递测试**、投递记录。 |
-| 想上线就有自动推送，需要先做什么？ | 补 Arq worker + cron 扫描循环（见 §7）。这是**功能缺口**，不是部署配置问题。 |
+| 部署后能不能**自动采集**新闻？ | ✅ **能**。`worker` 容器每分钟按 `cron_expr` 扫描，到点自动抓取。 |
+| 部署后能不能**按用户设置自动推送**？ | ✅ **能**。按用户时区换算触发时间，到点走「抓取 → AI → 渲染 → 多渠道投递」。 |
+| 部署后能用什么？ | ✅ 自动/手动抓取、正文抽取、AI 深度总结、渠道管理、真实投递测试、投递记录（含触发来源）。 |
+| 自动推送靠什么实现？ | Arq worker + `tick` 扫描循环（见 §7）；Redis 提供队列、去重与 per-user 互斥锁。 |
 
-> 一句话：**部署解决「跑起来」，不解决「自动跑」**。这两件事要分开排期。
+> 一句话：**部署后即可自动跑**。`docker compose up` 会同时拉起 api / worker / db / redis 四个容器。
 
 ---
 
@@ -185,9 +185,16 @@ volumes:
   newsradar_output:
 ```
 
-### 5.4 单进程说明
+### 5.4 四个容器各做什么
 
-`worker` 服务当前命令是 `tail -f /dev/null`（空跑），且需要 `--profile worker` 才会启动。**不用启动它**，启动了也不干活。
+| 容器 | 作用 |
+|---|---|
+| `api` | FastAPI + 前端 SPA，启动前自动 `alembic upgrade head` |
+| `worker` | Arq worker，每分钟扫描调度、到点执行抓取与推送 |
+| `db` | PostgreSQL 16，存用户/订阅/渠道/调度/投递记录 |
+| `redis` | 任务队列、`job_id` 去重、per-user 互斥锁 |
+
+`api` 与 `worker` 共用一个镜像（`newsradar:dev`），只是入口不同。
 
 ---
 
@@ -270,45 +277,65 @@ proxy_send_timeout 300s;
 
 ---
 
-## 7. 回答：部署后能自动采集与自动推送吗？
+## 7. 自动采集与自动推送
 
-### 7.1 现状：不能
+### 7.1 结论：能，由 `worker` 容器负责
 
 | 检查项 | 结果 |
 |---|---|
-| `arq` 是否被 import | ❌ 全项目零引用（仅在 pyproject 声明） |
-| worker 容器做什么 | ❌ `tail -f /dev/null` 空跑 |
-| `user_schedules.cron_expr` 谁读 | ❌ 无人读取，只做过「5 段」字符串校验 |
-| `next_run_at` 谁写 | ❌ 从未写入 |
-| `enabled` 谁读 | ❌ 无人读取 |
-| Redis 用在哪 | 仅 `/health/ready` 探活 |
+| `app/worker.py` | ✅ Arq `WorkerSettings`，注册 `tick` + `run_user_pipeline` |
+| worker 容器做什么 | ✅ `arq app.worker.WorkerSettings`，已去掉 `profiles`，`docker compose up` 即随起 |
+| `cron_expr` 谁读 | ✅ `tick` 每分钟扫描，按用户时区换算到期时间 |
+| `next_run_at` 谁写 | ✅ 保存调度时预计算；`tick` 执行后推进到下一次 |
+| `enabled` 谁读 | ✅ 关闭后 `next_run_at` 置空，worker 不再处理该用户 |
+| Redis 用在哪 | ✅ 任务队列 + 按 `job_id` 去重 + per-user 互斥锁 |
 
-所以：**部署完成后，用户配的推送时间不会生效，也不会自动抓取**。所有采集/推送都必须人工点按钮。
+### 7.2 运行机制
 
-### 7.2 要补什么（最小闭环）
-
-1. `app/worker.py`：定义 Arq `WorkerSettings`，注册两个任务
-   - `run_user_pipeline(user_id)`：调 `pipeline_runner.run_pipeline_for_user()`
-   - `tick()`：每分钟扫 `user_schedules`，按 `cron_expr` 判断是否到期，命中则 `enqueue_job`，并回写 `next_run_at`
-2. 把 `docker-compose.yml` 的 worker 命令改成 `arq app.worker.WorkerSettings`，去掉 `profiles`
-3. 加一个启动时补跑的补偿逻辑（服务重启期间错过的时段）
-4. 前端「调度」页增加「下次执行时间」的真实展示（现在恒为「待调度器计算」）
-
-预估：`tick` 扫描 + 入队 + 回写是主体工作量，任务本身已有的 `run_pipeline_for_user` 可直接复用。
-
-### 7.3 临时替代方案（不改代码，能先跑起来）
-
-用**宝塔「计划任务」**定时调接口，按分钟粒度触发「抓取 + 投递」：
-
-1. 先给后端加一个服务级令牌端点（现有 `/subscriptions/crawl` 需要用户 JWT，不适合外部调用）；
-2. 宝塔 → 计划任务 → Shell 脚本，每分钟执行一次：
-
-```sh
-curl -s -X POST http://127.0.0.1:8000/internal/tick \
-  -H "X-Internal-Token: $INTERNAL_TOKEN"
+```
+每分钟 ──► tick(扫描 user_schedules.enabled=true 且 next_run_at <= now)
+              ├─ 未到期        → 跳过
+              ├─ 到点在窗口内   → enqueue_job(run_user_pipeline, job_id=run:{uid}:{到点时间})
+              │                   └─► 抓取 → AI 深度总结 → 渲染 → 多渠道投递
+              └─ 上次是空的     → 只补算 next_run_at(不立刻打扰)
+            └─ 同批提交:把 next_run_at 推进到下一次
 ```
 
-缺点：绕过了用户级 `cron_expr` 语义（只能全量统一跑），且需要新增端点。**只适合单人自用的过渡期**，不建议作为最终形态。
+三个保证幂等的设计：
+
+| 机制 | 作用 |
+|---|---|
+| `job_id = run:{uid}:{到点时间}` | 同一次到点重复扫描只入队一次（arq 按 job_id 去重） |
+| `next_run_at` 与入队同批提交 | 正常路径下不会重复；提交失败也只会被 job_id 拦下 |
+| Redis `SET NX` per-user 锁 | 上一个用户的抓取还没跑完时不会再叠一个 |
+
+**补跑窗口**（`SCHEDULE_CATCHUP_SECONDS`，默认 3600 秒）：worker 重启时 `run_at_startup=True` 会立刻扫一次；错过时间在窗口内就补跑一次，超出则放弃本次只推下次——避免停机一整天后一上线就把用户集中轰炸。
+
+**不重试**（`ARQ_MAX_TRIES` 默认 1）：投递不幂等，重试会让用户收到重复报告。投递阶段异常被收敛进结果并写日志，单渠道失败会写进 `notification_logs`。
+
+### 7.3 部署与自检
+
+`docker compose up -d --build` 后应有 4 个容器，其中 `newsradar-worker` 日志应出现：
+
+```
+worker 就绪:队列=redis://redis:6379/0 并发=4 补跑窗口=3600s
+```
+
+常用排查命令（在宝塔终端执行）：
+
+```sh
+docker compose -f newsradar/docker-compose.yml logs -f worker       # 看调度日志
+docker compose -f newsradar/docker-compose.yml ps                   # 4 个容器都应 Up
+docker exec -it newsradar-redis redis-cli keys 'arq:*'              # 队列里有任务说明 tick 生效
+```
+
+前端「调度」页的「下一次运行」不再是「待调度器计算」，而是真实时间；「投递记录」页会出现 `trigger=schedule` 的记录，与手工测试（`trigger=test`）区分开。
+
+> 注意：worker 与 api 必须共用同一个 `newsradar_output` 卷、并都设置 `TRENDRADAR_WORK_DIR=/app/vendor`。本仓库 compose 已配好，若自行改过请核对——否则 worker 抓的数据 api 读不到。
+
+### 7.4 不要再叠一层「宝塔计划任务」
+
+`worker` 自己就是调度器（内含每分钟的 cron），**不需要**在宝塔「计划任务」里再定时调接口。若两边都配，同一时间段会被触发两次；虽然有 `job_id` 去重与 per-user 锁兜底，但没必要引入这种不确定性。
 
 ---
 
@@ -324,10 +351,12 @@ curl -s -X POST http://127.0.0.1:8000/internal/tick \
 | 6 | 平台清单 | 「订阅」页显示 11 个平台及其最近更新时间 |
 | 7 | 抓取 | 点「立即抓取」30–60 秒内出结果，条数 > 0 |
 | 8 | 渠道 | 建渠道 → 点「测试」→ 真实渠道收到**当前榜单**（非测试文案） |
-| 9 | 记录 | 「投递记录」页能看到 status/items/detail |
-| 10 | 安全 | `DEBUG=false`；`/api/v1/debug/*` 返回 404；CORS 已收敛为自有域名 |
-| 11 | 持久化 | 重启容器后 `output/news/` 数据仍在 |
-| 12 | 备份 | 有 PG 定时备份 + `.env` 的 `CREDENTIAL_ENCRYPTION_KEY` 异地留存 |
+| 9 | 记录 | 「投递记录」页能看到 status/items/detail，且能区分 `schedule` / `test` |
+| 10 | 自动调度 | worker 日志出现「worker 就绪」；「调度」页「下一次运行」显示为具体时间（非「待调度器计算」） |
+| 11 | 自动推送 | 把 cron 改成 2 分钟后 → 等待 → 投递记录里出现 `trigger=schedule`，且渠道真实收到 |
+| 12 | 安全 | `DEBUG=false`；`/api/v1/debug/*` 返回 404；CORS 已收敛为自有域名 |
+| 13 | 持久化 | 重启容器后 `output/news/` 数据仍在 |
+| 14 | 备份 | 有 PG 定时备份 + `.env` 的 `CREDENTIAL_ENCRYPTION_KEY` 异地留存 |
 
 ---
 
@@ -367,7 +396,9 @@ $C up --build -d
 | 反代 502 | api 没起来或端口不对 | 本机 `curl 127.0.0.1:8000/health` 排障 |
 | 用 IP 访问 403，用 localhost 正常 | 服务器/本机设了 `HTTP_PROXY` 且 `NO_PROXY` 不含该 IP | 给该地址加代理例外，或直连内网端口 |
 | 重启后历史抓取数据消失 | 未挂载 `/app/vendor/output` | 见 §5.3 |
-| 定时任务不生效 | **功能未实现** | 见 §7 |
+| 定时任务不生效 | worker 没起 / cron 未保存 / 超出补跑窗口 | 看 `logs -f worker` 是否有「调度扫描」输出；核对「调度」页 `next_run_at` |
+| 自动推送把同一份报告发了两次 | 宝塔计划任务与 worker 重复触发 | 只保留 worker，见 §7.4 |
+| worker 抓到了数据但 api 看不到 | 两个容器没共用 `newsradar_output` 卷 | 见 §5.3 与 §7.3 |
 
 ---
 
@@ -393,10 +424,16 @@ $C up --build -d
 | 依赖组合可用 | 该 venv 内 import 应用 | starlette / sse-starlette / fastapi 均正常 |
 | `docker-compose.yml` | YAML 解析 + 字段校验 | 通过；`api.command` 无 `--reload`，`volumes` 含 `newsradar_output` |
 | Dockerfile COPY 源 | 逐个检查 12 个源路径 | 全部存在，且不再被 `.dockerignore` 排除 |
-| 后端回归 | `pytest` | 56 passed |
+| 后端回归 | `pytest` | 83 passed（新增 27 个调度/worker 用例） |
 | 运行态 | 重启后探活 | `/health` 200，`/` 返回 `text/html` |
+| 调度 API | PUT 合法 cron / 非法 cron / 关闭 / 重开 | 合法→`next_run_at=2026-12-12T01:00:00Z`（= 次日 09:00 北京）；非法→422；关闭→`null`；重开→重算 |
+| 自动推送全链路 | 真实 DB：置 `next_run_at` 过期 → `tick` → 执行任务 → 本地 Webhook 接收 | `due=1 queued=1`，job_id `run_user_pipeline:1:20261211T1315`；执行 45.1s；抓取 255 条；投递 `webhook=True`；记录 `trigger=schedule status=success items=11`，接收端收到真实报告正文 |
+| 去重 | 同一触发时刻连续两次 `tick` | 第二次 `duplicate` 命中，未重复入队 |
+| 补跑 | 把 `next_run_at` 设为 1 天前 | 判定 `skip`，只推进下次时间，不补跑 |
 
-**未覆盖**：本机无 Docker 守护进程，**未实际执行 `docker build`**。以上为静态与等价环境验证，首次真机构建仍建议留出观察时间（镜像层较大，`pip install -e /app/vendor` 步骤最慢）。
+**未覆盖**：本机无 Docker 守护进程，**未实际执行 `docker build`**；本机也没有 Redis，队列层用与 arq 语义一致的入队桩验证（`job_id` 去重、`SET NX` 锁行为）。
+
+**未覆盖 · 队列传输**：真正的 `arq` worker 进程未在本地拉起过，线上首次启动请按 §7.3 确认「worker 就绪」日志与 `arq:*` key。
 
 ---
 

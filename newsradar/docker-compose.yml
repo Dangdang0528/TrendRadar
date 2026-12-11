@@ -19,6 +19,9 @@ services:
     environment:
       - DATABASE_URL=postgresql+psycopg://newsradar:newsradar@db:5432/newsradar
       - REDIS_URL=redis://redis:6379/0
+      # 镜像里 trendradar 在 /app/vendor,Dockerfile 也是把 config/ 放这里;
+      # 不显式指定会退回默认值 /workspace(镜像内不存在),抓取数据会落到卷外。
+      - TRENDRADAR_WORK_DIR=/app/vendor
     ports:
       - "8000:8000"
     volumes:
@@ -35,6 +38,7 @@ services:
       sh -c "alembic upgrade head &&
              uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
 
+  # 定时 worker:每分钟扫描 user_schedules,到点执行 抓取 → AI → 投递
   worker:
     build:
       context: ..
@@ -45,15 +49,19 @@ services:
     environment:
       - DATABASE_URL=postgresql+psycopg://newsradar:newsradar@db:5432/newsradar
       - REDIS_URL=redis://redis:6379/0
+      - TRENDRADAR_WORK_DIR=/app/vendor
+    # 与 api 共用同一个卷:worker 抓到的数据 api 要能读到(反之亦然)
+    volumes:
+      - newsradar_output:/app/vendor/output
     depends_on:
+      api:
+        condition: service_started
       db:
         condition: service_healthy
       redis:
         condition: service_started
     restart: unless-stopped
-    # 阶段 2 启用 arq worker;阶段 0 先空跑
-    command: ["tail", "-f", "/dev/null"]
-    profiles: ["worker"]
+    command: ["arq", "app.worker.WorkerSettings"]
 
   db:
     image: postgres:16-alpine

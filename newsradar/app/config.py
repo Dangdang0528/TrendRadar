@@ -39,9 +39,16 @@ class Settings(BaseSettings):
 
     # === Redis / 队列 ===
     REDIS_URL: str = "redis://redis:6379/0"
-    ARQ_MAX_TRIES: int = 3
+    # 默认不重试:投递不幂等,重试会让用户收到重复报告。
+    # 单次失败的原因会写入 notification_logs,需要重试时可调大。
+    ARQ_MAX_TRIES: int = 1
     ARQ_TIMEOUT_SECONDS: int = 600
     WORKER_CONCURRENCY: int = 4
+
+    # === 调度 ===
+    # 错过多久之内仍补跑一次。worker 停了一整天再启动时,
+    # 超过该窗口的调度不再补跑,避免一上线就集中轰炸用户。
+    SCHEDULE_CATCHUP_SECONDS: int = 3600
 
     # === 邮件(注册激活) ===
     SMTP_HOST: Optional[str] = None
