@@ -139,6 +139,36 @@ export interface DeliveryLog {
   sent_at: string
 }
 
+/** 事件下的一篇报道 */
+export interface EventMember {
+  title: string
+  url: string
+  source_name: string
+}
+
+/** 聚合后的一条事件(同一事件的多篇报道合成一条) */
+export interface NewsEventItem {
+  event_id: string
+  title: string
+  url: string
+  source_name: string
+  sources: string[]
+  source_count: number
+  heat: number
+  first_time: string | null
+  last_time: string | null
+  group: string
+  kind: 'hotlist' | 'rss'
+  members: EventMember[]
+}
+
+export interface EventList {
+  total_titles: number
+  total_events: number
+  merged_events: number
+  events: NewsEventItem[]
+}
+
 /** 调试:热榜条目(供试抓正文选源) */
 export interface HotlistItem {
   title: string

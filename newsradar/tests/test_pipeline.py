@@ -34,6 +34,19 @@ def _fake_crawl(self, ids_list, request_interval=100, domain_rules=None):
     return results, {"weibo": "微博"}, []
 
 
+def _fake_crawl_duplicates(self, ids_list, request_interval=100, domain_rules=None):
+    """模拟同一事件被两个平台同时收录(标题措辞不同)"""
+    results = {
+        "weibo": {
+            "郑钦文首进中网决赛": {"ranks": [1], "url": "https://a.ex/zq1", "mobileUrl": ""},
+        },
+        "baidu": {
+            "郑钦文首次晋级中网女单决赛": {"ranks": [3], "url": "https://b.ex/zq2", "mobileUrl": ""},
+        },
+    }
+    return results, {"weibo": "微博", "baidu": "百度"}, []
+
+
 class FakeAIClient:
     def __init__(self, config):
         pass
@@ -97,6 +110,32 @@ def test_crawl_and_filter_applies_keyword(monkeypatch):
     # 抓取摘要可用于前端展示
     assert outcome.platforms == ["weibo"]
     assert not outcome.failed
+
+
+def test_pipeline_aggregates_same_event(monkeypatch):
+    """同一事件的多平台报道在进入 AI 总结/投递前应合并为一条"""
+    monkeypatch.setattr(fetcher_mod.DataFetcher, "crawl_websites", _fake_crawl_duplicates)
+    monkeypatch.setattr(get_settings(), "AI_API_KEY", "", raising=False)
+
+    uid = asyncio.run(_create_user(enable_ai=False, keyword="郑钦文"))
+
+    async def _add_baidu() -> None:
+        from app.models.subscription import Subscription
+
+        async with AsyncSessionLocal() as s:
+            s.add(Subscription(user_id=uid, type="platform", target="baidu", name="百度"))
+            await s.commit()
+
+    # 两个平台各收录一次同一事件
+    asyncio.run(_add_baidu())
+    out = asyncio.run(pr.run_pipeline_for_user(uid))
+
+    assert out["ok"], out
+    events = out["steps"]["events"]["hotlist"]
+    assert events["titles"] == 2
+    assert events["events"] == 1
+    assert events["merged"] == 1
+    assert events["removed"] == 1
 
 
 def test_full_pipeline_end_to_end(monkeypatch):

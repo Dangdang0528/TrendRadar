@@ -5,6 +5,12 @@ import { useAuth } from '../auth'
 const NAV = [
   { to: '/', label: '概览', icon: 'M3 3h7v7H3zM14 3h7v4h-7zM14 11h7v10h-7zM3 14h7v7H3z', end: true },
   { to: '/subscriptions', label: '订阅', icon: 'M4 6h16M4 12h16M4 18h10', end: false },
+  {
+    to: '/events',
+    label: '事件聚合',
+    icon: 'M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5M3 17l9 5 9-5',
+    end: false,
+  },
   { to: '/schedule', label: '调度与 AI', icon: 'M12 8v4l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', end: false },
   { to: '/channels', label: '投递渠道', icon: 'M4 4h16v16H4zM4 9l8 5 8-5', end: false },
   { to: '/deliveries', label: '投递记录', icon: 'M4 5h16v14H4zM8 9h8M8 13h8M8 17h4', end: false },
