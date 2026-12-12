@@ -24,7 +24,7 @@ class ArticleContent(Base):
     """正文缓存:一条记录 = 一个 url 的抓取正文"""
 
     __tablename__ = "article_contents"
-    # 命中缓存:同 url 快速查;过期清理:按 created_at 批量删
+    # 命中缓存:同 url 快速查;过期清理:按 fetched_at 批量删
     __table_args__ = (
         Index("ix_article_contents_fetched_at", "fetched_at"),
     )
@@ -41,6 +41,17 @@ class ArticleContent(Base):
     domain: Mapped[str | None] = mapped_column(String(255))
     # 抓取是否成功;失败时 content 可为空,避免反复失败重抓
     success: Mapped[bool] = mapped_column(default=False, nullable=False)
+    # 抓取结果分类:ok / empty / too_short / blocked / http_error / timeout / network_error
+    status: Mapped[str] = mapped_column(
+        String(16), default="unknown", server_default="unknown", nullable=False
+    )
+    # 失败原因(截断保存,便于在后台/日志里定位)
+    error: Mapped[str | None] = mapped_column(Text)
+    # 已尝试次数;达到上限或永久性失败后不再抓
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 抓取用时(ms),供调优
     elapsed_ms: Mapped[int | None] = mapped_column(BigInteger)
     fetched_at: Mapped[datetime] = mapped_column(

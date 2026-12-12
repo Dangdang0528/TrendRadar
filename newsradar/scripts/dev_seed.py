@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sqlalchemy import select  # noqa: E402
 
 import app.models  # noqa: F401,E402  注册全部 ORM 模型
+from app.config import get_settings  # noqa: E402
 from app.db import AsyncSessionLocal, Base, engine  # noqa: E402
 from app.models.subscription import Subscription  # noqa: E402
 from app.models.user import User  # noqa: E402
@@ -27,9 +28,40 @@ DEMO_EMAIL = "demo@example.com"
 DEMO_PASSWORD = "demo12345"
 
 
+async def _ensure_dev_columns(conn) -> None:
+    """开发库兼容:create_all 不会给已存在的表补新列(生产由 alembic 负责)。
+
+    run-dev.sh 的契约是「幂等」,所以对正文质量闸门新增的列做一次轻量 ALTER,
+    避免每次加字段都要删库重来。
+    """
+    if not get_settings().DATABASE_URL.startswith("sqlite"):
+        return
+    cursor = await conn.exec_driver_sql("PRAGMA table_info(article_contents)")
+    existing = {row[1] for row in cursor.all()}
+    additions = {
+        "status": "VARCHAR(16) NOT NULL DEFAULT 'unknown'",
+        "error": "TEXT",
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "last_attempt_at": "DATETIME",
+    }
+    for name, ddl in additions.items():
+        if name not in existing:
+            await conn.exec_driver_sql(
+                f"ALTER TABLE article_contents ADD COLUMN {name} {ddl}"
+            )
+            print(f"  为 article_contents 补列 {name}")
+
+    # 历史行回填:有正文才算成功;其它标记为失败
+    await conn.exec_driver_sql(
+        "UPDATE article_contents SET status = CASE WHEN success THEN 'ok' ELSE 'failed' END,"
+        " attempts = 1 WHERE status = 'unknown'"
+    )
+
+
 async def main() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await _ensure_dev_columns(conn)
 
     async with AsyncSessionLocal() as db:
         user = (

@@ -80,6 +80,15 @@ class Settings(BaseSettings):
     CONTENT_EXTRACT_TIMEOUT: int = 10
     # 正文缓存保留时长(天),到期的缓存会被清理任务删除
     CONTENT_CACHE_TTL_DAYS: int = 30
+    # 最小正文字数:低于它的结果视为没抓到正文(登录页/JS 墙/只有导航)
+    CONTENT_MIN_CHARS: int = 160
+    # 同一链接最多尝试几次(永久性失败如 404/登录页只算一次)
+    CONTENT_MAX_ATTEMPTS: int = 2
+    # 可重试失败(超时/5xx/正文过短)隔多久再试(分钟)
+    CONTENT_RETRY_MINUTES: int = 60
+    # 同域名在窗口内失败这么多次就熔断,暂停抓取一段时间(避免对反爬站点持续打)
+    CONTENT_DOMAIN_FAILURE_THRESHOLD: int = 3
+    CONTENT_DOMAIN_COOLDOWN_MINUTES: int = 30
 
     # === TrendRadar 核心 ===
     # trendradar 的工作目录(读取 config/*.txt prompt、写入 output/news/*.db)

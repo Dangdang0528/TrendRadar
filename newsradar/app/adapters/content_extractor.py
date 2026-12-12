@@ -1,21 +1,31 @@
-"""正文抓取适配器:基于 trafilatura 抓取热搜链接的正文,并写入数据库缓存
+# coding=utf-8
+"""正文抓取适配器:抓取热搜链接正文,带质量闸门与失败治理
 
 定位:在不改上游 trendradar 的前提下,为"正文级 AI 深度总结"提供正文来源。
 
-设计:
-1. 抓取用开源库 trafilatura(fetch_url + extract),不重复造轮子。
-2. "url → 正文" 缓存到 article_contents 表,命中缓存直接返回,避免重复抓取。
-3. 失败记录(success=False),后续可据此跳过,不反复重试坏链接。
-4. 提供 clean_old_cache() 供定时任务删除超过缓存 TTL 的过期记录。
+流水线:网络抓取 → 正文化判定 → 截断 → 缓存
+
+质量闸门(与 AIHOT 的 content/extract 同思路,按本项目规模精简):
+1. 网络层区分超时 / HTTP 错误 / 连接失败,不再一律当成"没有正文";
+2. 正文化判定:最小字数 + 登录页 / 验证码 / "请开启 JS" 识别,避免把导航、
+   弹窗或登录框当正文交给模型;
+3. 逐域名熔断:同一域名在窗口内连续失败达到阈值就暂停抓取一段时间,避免
+   对反爬站点反复重试;
+4. 失败不再永久跳过:永久性失败(404/403/登录页)只试一次,可恢复失败
+   (超时/5xx/正文过短)按退避窗口重试,累计到上限才放弃;
+5. 结果分类与失败原因落库(status/error/attempts/last_attempt_at),便于
+   在「试抓正文」与数据库中定位问题。
 """
 
 import asyncio
+import re
+import threading
 import time
-from datetime import UTC
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
 import requests
-from requests import RequestException
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -32,25 +42,137 @@ except ImportError:  # pragma: no cover
     HAS_TRAFILATURA = False
     extract = None  # type: ignore
 
+# 抓取结果分类
+STATUS_OK = "ok"
+STATUS_EMPTY = "empty"
+STATUS_TOO_SHORT = "too_short"
+STATUS_BLOCKED = "blocked"
+STATUS_HTTP_ERROR = "http_error"
+STATUS_TIMEOUT = "timeout"
+STATUS_NETWORK_ERROR = "network_error"
+STATUS_ERROR = "error"
+
+# 判定为永久性失败的状态:再试也是同样结果
+_PERMANENT_STATUSES = frozenset({STATUS_BLOCKED, "failed"})
+# 触发登录墙/反爬页的 HTTP 状态码
+_PERMANENT_HTTP = frozenset({400, 401, 403, 404, 410, 451})
+# 正文过短时,出现这些词更像登录/验证页而不是短新闻
+_SHORT_BLOCK_HINTS = (
+    "扫码登录", "请先登录", "登录后查看", "登录后继续", "验证码", "人机验证",
+    "安全验证", "滑动验证", "sign in to continue", "enable javascript",
+)
+_BLOCK_TITLE_HINTS = (
+    "just a moment", "attention required", "access denied", "captcha",
+    "验证码", "人机验证", "安全验证", "滑动验证", "请开启 javascript",
+    "enable javascript", "sign in", "log in", "登录",
+)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_SENTENCE_ENDS = "。！？!?\n"
+_ERROR_MAX_CHARS = 200
+
+
+@dataclass(frozen=True)
+class ExtractResult:
+    """单篇抓取的结果与分类"""
+
+    text: str | None
+    status: str
+    error: str | None = None
+    elapsed_ms: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return self.status == STATUS_OK and bool(self.text)
+
+
+class DomainCircuit:
+    """逐域名熔断器(进程内)
+
+    同一域名在窗口内失败达到阈值即暂停,冷却期内直接跳过;
+    成功一次即清空该域名的失败计数。
+    """
+
+    def __init__(
+        self,
+        *,
+        threshold: int,
+        window_minutes: int,
+        cooldown_minutes: int,
+        clock=time.monotonic,
+        max_domains: int = 512,
+    ) -> None:
+        self._threshold = max(1, threshold)
+        self._window = window_minutes * 60
+        self._cooldown = cooldown_minutes * 60
+        self._clock = clock
+        self._max_domains = max_domains
+        self._failures: dict[str, list[float]] = {}
+        self._paused_until: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def skip_reason(self, domain: str) -> str | None:
+        """冷却期内返回原因,否则返回 None"""
+        if not domain:
+            return None
+        now = self._clock()
+        with self._lock:
+            until = self._paused_until.get(domain)
+            if until is None:
+                return None
+            if until > now:
+                return f"域名熔断中(剩余 {int(until - now)}s)"
+            self._paused_until.pop(domain, None)
+            self._failures.pop(domain, None)
+            return None
+
+    def record(self, domain: str, *, ok: bool) -> None:
+        if not domain:
+            return
+        now = self._clock()
+        with self._lock:
+            if ok:
+                self._failures.pop(domain, None)
+                return
+            hits = [t for t in self._failures.get(domain, []) if now - t <= self._window]
+            hits.append(now)
+            self._failures[domain] = hits
+            if len(hits) >= self._threshold:
+                self._paused_until[domain] = now + self._cooldown
+                self._failures.pop(domain, None)
+                print(f"[正文抓取] 域名 {domain} 连续失败 {len(hits)} 次,暂停抓取")
+            self._evict(now)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._failures.clear()
+            self._paused_until.clear()
+
+    def _evict(self, now: float) -> None:
+        """防止长时间运行后字典无限增长"""
+        if len(self._failures) <= self._max_domains:
+            return
+        for domain in list(self._failures)[: len(self._failures) - self._max_domains]:
+            self._failures.pop(domain, None)
+
+
+# 进程级单例:同一 worker 内的所有抓取共享熔断状态
+# 失败统计窗口与冷却期用同一时长(见 CONTENT_DOMAIN_COOLDOWN_MINUTES)
+_domain_circuit = DomainCircuit(
+    threshold=settings.CONTENT_DOMAIN_FAILURE_THRESHOLD,
+    window_minutes=settings.CONTENT_DOMAIN_COOLDOWN_MINUTES,
+    cooldown_minutes=settings.CONTENT_DOMAIN_COOLDOWN_MINUTES,
+)
+
 
 class ContentExtractor:
-    """正文抓取器:带并发、单篇失败隔离、数据库缓存"""
+    """正文抓取器:带并发、单篇失败隔离、数据库缓存与质量闸门"""
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
         self.session_factory = session_factory
 
     async def get(self, url: str) -> str | None:
-        """获取单个链接正文:先查缓存,未命中则抓取并写缓存"""
-        async with self.session_factory() as session:
-            row = await session.scalar(
-                select(ArticleContent).where(ArticleContent.url == url)
-            )
-            if row and row.content:
-                return row.content
-
-        content = await asyncio.to_thread(_extract_once, url)
-        await self._store(url, content)
-        return content
+        """获取单个链接正文:先查缓存,未命中则按重试策略抓取"""
+        return (await self.get_many([url])).get(url)
 
     async def get_many(
         self,
@@ -58,63 +180,105 @@ class ContentExtractor:
         concurrency: int | None = None,
         force: bool = False,
     ) -> dict[str, str]:
-        """批量获取;返回 {url: 正文},无正文的 url 不在结果中。
+        """批量获取;返回 {url: 正文},没拿到可用正文的 url 不在结果中。
 
         - 命中缓存的直接取,避免重复抓取
         - 未命中用信号量限并发,单篇失败不影响整体
-        - force=True 时跳过缓存读取(仍写回缓存),用于调试试抓最新效果
+        - force=True 时跳过缓存与重试策略(仍受域名熔断约束之外),用于调试预览
         """
         concurrency = concurrency or settings.CONTENT_EXTRACT_MAX_WORKERS
         sem = asyncio.Semaphore(concurrency)
 
-        # 1. 一次性查缓存
-        cached: dict[str, str] = {}
-        if not force:
-            async with self.session_factory() as session:
-                rows = await session.scalars(
-                    select(ArticleContent).where(ArticleContent.url.in_(urls))
-                )
-                cached = {r.url: r.content for r in rows if r.content}
-
-        results = {u: c for u, c in cached.items()}
-        to_fetch = [u for u in urls if u not in cached]
+        cached, to_fetch = await self._plan(urls, force=force)
+        results = dict(cached)
 
         async def _one(url: str) -> None:
+            domain = _domain_of(url) or ""
+            if not force:
+                reason = _domain_circuit.skip_reason(domain)
+                if reason:
+                    print(f"[正文抓取] skip {url} ({reason})")
+                    return
             async with sem:
-                try:
-                    content = await asyncio.to_thread(_extract_once, url)
-                except Exception:  # noqa: BLE001 - 单篇解析异常不应中断整体批量
-                    content = None
-                if content:
-                    await self._store(url, content)
-                    results[url] = content
-                    print(f"[正文抓取] ok {url} ({len(content)}字)")
-                else:
-                    print(f"[正文抓取] skip {url}")
+                result = await asyncio.to_thread(_extract_once, url)
+            _domain_circuit.record(domain, ok=result.ok)
+            await self._store(url, result)
+            if result.ok:
+                results[url] = result.text or ""
+                print(f"[正文抓取] ok {url} ({len(result.text or '')}字)")
+            else:
+                print(f"[正文抓取] skip {url} ({result.status}: {result.error or '-'})")
 
         if to_fetch:
             await asyncio.gather(*(_one(u) for u in to_fetch))
         return results
 
-    async def _store(self, url: str, content: str | None) -> None:
-        """写入/更新缓存。失败同样落库(success=False),避免反复失效重抓。"""
+    async def _plan(self, urls: list[str], *, force: bool) -> tuple[dict[str, str], list[str]]:
+        """决定哪些 url 直接命中缓存、哪些需要抓取、哪些应当跳过"""
+        now = datetime.now(UTC)
+        async with self.session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(ArticleContent).where(ArticleContent.url.in_(urls))
+                )
+            ).all()
+        by_url = {r.url: r for r in rows}
+
+        cached: dict[str, str] = {}
+        to_fetch: list[str] = []
+        for url in urls:
+            row = by_url.get(url)
+            if row is None:
+                to_fetch.append(url)
+                continue
+
+            status = row.status or ("ok" if row.success else "failed")
+            if row.content and status == STATUS_OK:
+                cached[url] = row.content
+                continue
+            if force:
+                to_fetch.append(url)
+                continue
+            if _is_permanent(status, row.error):
+                continue
+            if (row.attempts or 0) >= settings.CONTENT_MAX_ATTEMPTS:
+                continue
+            last = _as_utc(row.last_attempt_at)
+            retry_after = timedelta(minutes=settings.CONTENT_RETRY_MINUTES)
+            if last is not None and now - last < retry_after:
+                continue
+            to_fetch.append(url)
+        return cached, to_fetch
+
+    async def _store(self, url: str, result: ExtractResult) -> None:
+        """写入/更新缓存:成功与失败都落库,失败带分类、原因与尝试次数"""
         domain = _domain_of(url) or ""
-        success = bool(content)
+        now = datetime.now(UTC)
         async with self.session_factory() as session:
             row = await session.scalar(
                 select(ArticleContent).where(ArticleContent.url == url)
             )
             if row:
-                row.content = content
+                row.content = result.text
                 row.domain = domain
-                row.success = success
+                row.success = result.ok
+                row.status = result.status
+                row.error = result.error
+                row.elapsed_ms = result.elapsed_ms
+                row.attempts = (row.attempts or 0) + 1
+                row.last_attempt_at = now
             else:
                 session.add(
                     ArticleContent(
                         url=url,
-                        content=content,
+                        content=result.text,
                         domain=domain,
-                        success=success,
+                        success=result.ok,
+                        status=result.status,
+                        error=result.error,
+                        attempts=1,
+                        last_attempt_at=now,
+                        elapsed_ms=result.elapsed_ms,
                     )
                 )
             await session.commit()
@@ -124,8 +288,6 @@ class ContentExtractor:
 
         供定时任务(如每日)调用;ttl_days 默认取配置 CONTENT_CACHE_TTL_DAYS。
         """
-        from datetime import datetime, timedelta
-
         ttl = ttl_days or settings.CONTENT_CACHE_TTL_DAYS
         cutoff = datetime.now(UTC) - timedelta(days=ttl)
         async with self.session_factory() as session:
@@ -136,7 +298,7 @@ class ContentExtractor:
             return res.rowcount or 0
 
 
-# ---- 模块级同步抓取函数(便于独立单元测试)----
+# ---- 模块级同步函数(便于独立单元测试)----
 
 
 def _domain_of(url: str) -> str | None:
@@ -147,19 +309,68 @@ def _domain_of(url: str) -> str | None:
         return None
 
 
-def _truncate(text: str, max_chars: int) -> str:
-    """按字符截断,避免切碎中文"""
-    return text if len(text) <= max_chars else text[:max_chars]
+def _as_utc(dt: datetime | None) -> datetime | None:
+    """SQLite 读回来是 naive,统一按 UTC 处理后再比较"""
+    if dt is None:
+        return None
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
 
 
-def _extract_once(url: str) -> str | None:
-    """单篇抓取(同步、阻塞)。
+def _is_permanent(status: str, error: str | None) -> bool:
+    """永久性失败:登录页/验证码,或 4xx(429 除外)"""
+    if status in _PERMANENT_STATUSES:
+        return True
+    if status == STATUS_HTTP_ERROR and error:
+        match = re.match(r"HTTP (\d{3})", error)
+        if match:
+            return int(match.group(1)) in _PERMANENT_HTTP
+    return False
 
-    用 requests 抓 HTML(可控超时/UA),再交给 trafilatura.extract 提取正文——
-    比 trafilatura.fetch_url 更可控(超时、请求头、代理),便于生产配置。
-    """
+
+def detect_block(html: str) -> str | None:
+    """识别登录墙/验证码/"请开启 JS" 页面,返回命中特征(用于日志)"""
+    match = _TITLE_RE.search(html[:200_000])
+    if not match:
+        return None
+    title = re.sub(r"\s+", " ", match.group(1)).strip().lower()
+    for hint in _BLOCK_TITLE_HINTS:
+        if hint in title:
+            return f"标题命中拦截特征:{hint}"
+    return None
+
+
+def looks_like_login(text: str) -> bool:
+    """正文极短且含登录/验证提示时,判定为登录墙"""
+    lowered = text.lower()
+    return any(hint in lowered for hint in _SHORT_BLOCK_HINTS)
+
+
+def truncate_at_sentence(text: str, max_chars: int) -> str:
+    """按句子边界截断,避免把半句话交给模型"""
+    if len(text) <= max_chars:
+        return text.strip()
+    head = text[:max_chars]
+    cut = max(head.rfind(ch) for ch in _SENTENCE_ENDS)
+    # 截点太靠前说明这段几乎没有句读,退化为硬截断
+    if cut >= max_chars // 2:
+        return head[: cut + 1].strip()
+    return head.strip()
+
+
+def _extract_once(url: str) -> ExtractResult:
+    """单篇抓取(同步、阻塞),返回带分类的结果"""
+    started = time.monotonic()
+
+    def done(text: str | None, status: str, error: str | None = None) -> ExtractResult:
+        return ExtractResult(
+            text=text,
+            status=status,
+            error=error[:_ERROR_MAX_CHARS] if error else None,
+            elapsed_ms=int((time.monotonic() - started) * 1000),
+        )
+
     if not HAS_TRAFILATURA:
-        raise RuntimeError("trafilatura 未安装,请执行 pip install trafilatura")
+        return done(None, STATUS_ERROR, "trafilatura 未安装,请执行 pip install trafilatura")
 
     headers = {
         "User-Agent": (
@@ -169,11 +380,18 @@ def _extract_once(url: str) -> str | None:
     }
     try:
         resp = requests.get(url, headers=headers, timeout=settings.CONTENT_EXTRACT_TIMEOUT)
-        resp.raise_for_status()
-        html = resp.text
-    except RequestException:
-        # 超时/连接失败/非 2xx:视为无正文,不中断批量
-        return None
+    except requests.Timeout as e:
+        return done(None, STATUS_TIMEOUT, str(e))
+    except requests.RequestException as e:
+        return done(None, STATUS_NETWORK_ERROR, f"{type(e).__name__}: {e}")
+
+    if resp.status_code >= 400:
+        return done(None, STATUS_HTTP_ERROR, f"HTTP {resp.status_code}")
+
+    html = resp.text
+    blocked = detect_block(html)
+    if blocked:
+        return done(None, STATUS_BLOCKED, blocked)
 
     # favor_precision:宁可漏,也不混入导航/评论等噪声(供正文级总结)
     text = extract(
@@ -183,9 +401,19 @@ def _extract_once(url: str) -> str | None:
         include_formatting=False,
         include_comments=False,
     )
+    text = (text or "").strip()
     if not text:
-        return None
-    return _truncate(text, settings.CONTENT_EXTRACT_MAX_CHARS)
+        return done(None, STATUS_EMPTY, "未解析出正文")
+
+    if len(text) < settings.CONTENT_MIN_CHARS:
+        if looks_like_login(text):
+            return done(None, STATUS_BLOCKED, "正文为登录/验证提示")
+        return done(
+            None, STATUS_TOO_SHORT,
+            f"正文仅 {len(text)} 字(阈值 {settings.CONTENT_MIN_CHARS})",
+        )
+
+    return done(truncate_at_sentence(text, settings.CONTENT_EXTRACT_MAX_CHARS), STATUS_OK)
 
 
 async def run_extraction_for_test() -> str:
