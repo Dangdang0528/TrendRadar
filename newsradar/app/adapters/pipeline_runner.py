@@ -33,6 +33,7 @@ from app.adapters.deep_summary import DeepSummaryResult, run_content_deep_summar
 from app.adapters.delivery import deliver_report_for_user
 from app.config import get_settings
 from app.db import AsyncSessionLocal, db_session
+from app.services import inbound_service
 from app.services.event_cluster import aggregate_stats
 
 # 抓取阶段需要临时切换进程级工作目录(trendradar 用相对路径读 config/、写 output/),
@@ -522,7 +523,15 @@ async def _run_pipeline(
         stats, rss_stats = outcome.stats, outcome.rss_stats
     result["steps"]["crawl"] = {"hotlist": len(stats or []), "rss": len(rss_stats or [])}
 
-    # 3. 事件聚合:同一事件的多平台报道只保留代表条目
+    # 3. 外部推送信源:把待消费条目并入 stats(自建爬虫等长尾来源)
+    inbound_group, inbound_ids = await inbound_service.load_pending_group(
+        db, user_id, user.timezone
+    )
+    if inbound_group:
+        stats = [inbound_group, *(stats or [])]
+    result["steps"]["inbound"] = {"pending": len(inbound_ids)}
+
+    # 4. 事件聚合:同一事件的多平台报道只保留代表条目
     # 热度在聚合里按"独立来源数 + 24h 半衰期"计算;推送与 AI 总结都消费去重后的结果
     agg = aggregate_stats(stats or [])
     stats = agg.stats
@@ -544,7 +553,7 @@ async def _run_pipeline(
         },
     }
 
-    # 4. 正文级 AI 深度总结
+    # 5. 正文级 AI 深度总结
     ai_result = await run_ai_deep_summary_for_user(user, stats or [], rss_stats, db=db)
     if ai_result is None:
         result["steps"]["ai_deep_summary"] = {"enabled": False}
@@ -559,7 +568,7 @@ async def _run_pipeline(
         }
         result["ai_deep_summary"] = ai_result
 
-    # 5. 报告渲染 + 多渠道投递
+    # 6. 报告渲染 + 多渠道投递
     # 投递不幂等(重跑会让用户收到重复消息),因此这里不向上抛异常触发重试,
     # 而是把失败原因收进结果:worker 记日志,单渠道失败已在 notification_logs 留痕。
     try:
@@ -581,5 +590,7 @@ async def _run_pipeline(
         result["ok"] = False
         return result
 
+    # 本次推送涉及的外部条目标记为已消费;投递异常时保持 pending,留给下一次
+    await inbound_service.mark_consumed(db, inbound_ids)
     result["ok"] = True
     return result

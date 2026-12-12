@@ -7,6 +7,7 @@
 from app.models.ai_usage import AIUsage
 from app.models.article_content import ArticleContent
 from app.models.delivery_channel import DeliveryChannel
+from app.models.inbound import InboundNews, InboundToken
 from app.models.notification_log import NotificationLog
 from app.models.subscription import Subscription
 from app.models.user import User
@@ -20,4 +21,6 @@ __all__ = [
     "AIUsage",
     "NotificationLog",
     "ArticleContent",
+    "InboundNews",
+    "InboundToken",
 ]

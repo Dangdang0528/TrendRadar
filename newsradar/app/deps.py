@@ -14,6 +14,7 @@ from app.models.user import User
 settings = get_settings()
 
 BEARER_HEADER = "Authorization"
+INGEST_TOKEN_HEADER = "X-Ingest-Token"
 
 
 async def get_current_user(
@@ -49,3 +50,33 @@ async def get_current_user(
 
 CurrentUser = Annotated[User, Depends(get_current_user)]
 DbSession = Annotated[AsyncSession, Depends(get_db)]
+
+
+async def get_ingest_user(
+    x_ingest_token: Annotated[str | None, Header(alias=INGEST_TOKEN_HEADER)] = None,
+    db: Annotated[AsyncSession, Depends(get_db)] = None,
+) -> User:
+    """推送接口鉴权:外部系统用 X-Ingest-Token(不是用户 JWT)"""
+    from app.services.inbound_service import find_user_by_token
+
+    if not x_ingest_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=f"缺少 {INGEST_TOKEN_HEADER} 请求头",
+        )
+    token = await find_user_by_token(db, x_ingest_token)
+    if token is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="推送令牌无效或已撤销",
+        )
+    user = await db.get(User, token.user_id)
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found or inactive",
+        )
+    return user
+
+
+IngestUser = Annotated[User, Depends(get_ingest_user)]

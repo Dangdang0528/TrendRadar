@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException, status
 from app.adapters import pipeline_runner
 from app.deps import CurrentUser, DbSession
 from app.schemas.event import EventListOut, EventMemberOut, EventOut
+from app.services import inbound_service
 from app.services.event_cluster import NewsEvent, aggregate_stats
 
 router = APIRouter(prefix="/events", tags=["events"])
@@ -60,10 +61,16 @@ async def list_events(
 
     outcome = await pipeline_runner.load_latest_stats_for_user(ctx)
     now = datetime.now(ZoneInfo(ctx.timezone or "Asia/Shanghai"))
-    hot = aggregate_stats(outcome.stats, now=now)
+    # 外部推送的条目也计入事件(同一事件可与热榜报道合并)
+    inbound_group = await inbound_service.load_recent_group(db, user.id, ctx.timezone)
+    hot_stats = ([inbound_group] if inbound_group else []) + list(outcome.stats)
+    hot = aggregate_stats(hot_stats, now=now)
     rss = aggregate_stats(outcome.rss_stats, now=now)
 
-    events = [_to_out(e, "hotlist") for e in hot.events]
+    def _kind(event: NewsEvent) -> str:
+        return "inbound" if event.group == inbound_service.INBOUND_GROUP else "hotlist"
+
+    events = [_to_out(e, _kind(e)) for e in hot.events]
     events += [_to_out(e, "rss") for e in rss.events]
 
     threshold = max(1, min_sources)

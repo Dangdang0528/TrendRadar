@@ -6,6 +6,7 @@ import type { EventList, NewsEventItem } from '../api/types'
 const KIND_LABEL: Record<string, string> = {
   hotlist: '热榜',
   rss: 'RSS',
+  inbound: '外部',
 }
 
 function formatTime(iso: string | null): string {

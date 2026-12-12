@@ -158,7 +158,7 @@ export interface NewsEventItem {
   first_time: string | null
   last_time: string | null
   group: string
-  kind: 'hotlist' | 'rss'
+  kind: 'hotlist' | 'rss' | 'inbound'
   members: EventMember[]
 }
 
@@ -195,4 +195,36 @@ export interface ExtractResult {
   total: number
   ok_count: number
   results: ExtractItem[]
+}
+
+/** 外部推送:令牌状态(不返回明文) */
+export interface InboundTokenStatus {
+  enabled: boolean
+  prefix: string | null
+  created_at: string | null
+}
+
+/** 新建/轮换令牌:明文仅本次返回 */
+export interface InboundTokenCreated {
+  token: string
+  prefix: string
+  created_at: string
+}
+
+/** 外部推送:已入库的条目 */
+export interface InboundNewsItem {
+  id: number
+  source: string
+  title: string
+  url: string
+  summary: string | null
+  status: 'pending' | 'consumed'
+  published_at: string | null
+  consumed_at: string | null
+  created_at: string | null
+}
+
+export interface InboundNewsList {
+  total: number
+  items: InboundNewsItem[]
 }

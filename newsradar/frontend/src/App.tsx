@@ -7,6 +7,7 @@ import Dashboard from './pages/Dashboard'
 import Deliveries from './pages/Deliveries'
 import Events from './pages/Events'
 import ExtractPreview from './pages/ExtractPreview'
+import Inbound from './pages/Inbound'
 import Login from './pages/Login'
 import Register from './pages/Register'
 import SchedulePage from './pages/SchedulePage'
@@ -35,6 +36,7 @@ export function App() {
         <Route path="channels" element={<Channels />} />
         <Route path="deliveries" element={<Deliveries />} />
         <Route path="events" element={<Events />} />
+        <Route path="inbound" element={<Inbound />} />
         <Route path="usage" element={<Usage />} />
         <Route path="extract" element={<ExtractPreview />} />
       </Route>

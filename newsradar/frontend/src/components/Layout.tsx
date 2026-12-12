@@ -11,6 +11,12 @@ const NAV = [
     icon: 'M12 3l9 5-9 5-9-5 9-5zM3 13l9 5 9-5M3 17l9 5 9-5',
     end: false,
   },
+  {
+    to: '/inbound',
+    label: '外部推送',
+    icon: 'M12 3v12m0 0l-4-4m4 4l4-4M4 17v3h16v-3',
+    end: false,
+  },
   { to: '/schedule', label: '调度与 AI', icon: 'M12 8v4l3 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z', end: false },
   { to: '/channels', label: '投递渠道', icon: 'M4 4h16v16H4zM4 9l8 5 8-5', end: false },
   { to: '/deliveries', label: '投递记录', icon: 'M4 5h16v14H4zM8 9h8M8 13h8M8 17h4', end: false },

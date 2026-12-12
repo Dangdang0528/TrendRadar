@@ -10,6 +10,9 @@ import type {
   ExtractResult,
   GlobalFilterWords,
   HotlistOut,
+  InboundNewsList,
+  InboundTokenCreated,
+  InboundTokenStatus,
   PlatformInfo,
   PlatformSelection,
   Schedule,
@@ -149,6 +152,13 @@ export const api = {
   // 事件聚合(最近一次抓取实时聚合,只读)
   events: (limit = 50, minSources = 1) =>
     request<EventList>(`/events?limit=${limit}&min_sources=${minSources}`),
+
+  // 外部推送(扩信源)
+  inboundNews: (limit = 20) => request<InboundNewsList>(`/ingest/news?limit=${limit}`),
+  inboundToken: () => request<InboundTokenStatus>('/ingest/token'),
+  createInboundToken: () =>
+    request<InboundTokenCreated>('/ingest/token', { method: 'POST' }),
+  revokeInboundToken: () => request<void>('/ingest/token', { method: 'DELETE' }),
 
   // 调试:正文试抓(仅后端 DEBUG 模式可用)
   hotlist: (date?: string, limit = 15) =>

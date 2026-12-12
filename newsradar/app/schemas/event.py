@@ -27,7 +27,7 @@ class EventOut(BaseModel):
     first_time: datetime | None = None
     last_time: datetime | None = None
     group: str = Field("", description="命中的关键词组")
-    kind: str = Field("hotlist", description="hotlist=热榜 / rss=RSS")
+    kind: str = Field("hotlist", description="hotlist=热榜 / rss=RSS / inbound=外部推送")
     members: list[EventMemberOut] = Field(default_factory=list)
 
 
