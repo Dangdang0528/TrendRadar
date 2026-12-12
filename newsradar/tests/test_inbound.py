@@ -162,6 +162,53 @@ def test_pipeline_consumes_pending_inbound(monkeypatch):
     assert asyncio.run(_status()) == "consumed"
 
 
+def test_ingest_rate_limit(monkeypatch):
+    """每人每分钟的推送次数上限:超限返回 429 + Retry-After"""
+    from types import SimpleNamespace
+
+    import app.api.ingest as ingest_mod
+
+    monkeypatch.setattr(
+        ingest_mod,
+        "get_settings",
+        lambda: SimpleNamespace(INGEST_RATE_LIMIT_PER_MINUTE=2),
+    )
+    ingest_mod.reset_rate_limit()
+
+    uid = asyncio.run(_create_user())
+    jwt_token, _ = auth_service.create_access_token(uid)
+    auth_headers = {"Authorization": f"Bearer {jwt_token}"}
+
+    with TestClient(app) as client:
+        raw = client.post("/api/v1/ingest/token", headers=auth_headers).json()["token"]
+        headers = {"X-Ingest-Token": raw}
+        payload = {
+            "items": [{"title": "限流测试", "url": "https://ext.example/r", "source": "压测"}]
+        }
+
+        assert client.post("/api/v1/ingest/news", headers=headers, json=payload).status_code == 200
+        assert client.post("/api/v1/ingest/news", headers=headers, json=payload).status_code == 200
+
+        blocked = client.post("/api/v1/ingest/news", headers=headers, json=payload)
+        assert blocked.status_code == 429, blocked.text
+        assert blocked.headers.get("Retry-After"), "超限要告诉调用方多久后重试"
+
+    # 换一个用户不受影响(限流按用户维度)
+    ingest_mod.reset_rate_limit()
+    other = asyncio.run(_create_user())
+    other_jwt, _ = auth_service.create_access_token(other)
+    with TestClient(app) as client:
+        raw2 = client.post(
+            "/api/v1/ingest/token", headers={"Authorization": f"Bearer {other_jwt}"}
+        ).json()["token"]
+        ok = client.post(
+            "/api/v1/ingest/news",
+            headers={"X-Ingest-Token": raw2},
+            json={"items": [{"title": "另一个用户的推送"}]},
+        )
+        assert ok.status_code == 200
+
+
 def test_ingest_api_flow():
     uid = asyncio.run(_create_user())
     jwt_token, _ = auth_service.create_access_token(uid)

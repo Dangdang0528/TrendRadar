@@ -35,6 +35,7 @@ from app.config import get_settings
 from app.db import AsyncSessionLocal, db_session
 from app.services import inbound_service
 from app.services.event_cluster import aggregate_stats
+from app.services.report_planner import plan_stats
 
 # 抓取阶段需要临时切换进程级工作目录(trendradar 用相对路径读 config/、写 output/),
 # 而 worker 会并发处理多个用户,必须串行化"切目录 + 抓取"这段临界区。
@@ -553,7 +554,25 @@ async def _run_pipeline(
         },
     }
 
-    # 5. 正文级 AI 深度总结
+    # 5. 报告编排:组内按事件热度排序,限制单来源与单分组条数
+    # 聚合只做去重,这一步决定"谁进报告、进几条",避免单一平台刷屏与报告过长
+    settings = get_settings()
+    plan = plan_stats(
+        stats or [],
+        max_per_source=settings.REPORT_MAX_PER_SOURCE,
+        max_per_group=settings.REPORT_MAX_ITEMS_PER_GROUP,
+    )
+    stats = plan.stats
+    result["steps"]["report_plan"] = {
+        "before": plan.total_before,
+        "after": plan.total_after,
+        "dropped_per_source": plan.dropped_per_source,
+        "dropped_per_group": plan.dropped_per_group,
+        "max_per_source": settings.REPORT_MAX_PER_SOURCE,
+        "max_per_group": settings.REPORT_MAX_ITEMS_PER_GROUP,
+    }
+
+    # 6. 正文级 AI 深度总结
     ai_result = await run_ai_deep_summary_for_user(user, stats or [], rss_stats, db=db)
     if ai_result is None:
         result["steps"]["ai_deep_summary"] = {"enabled": False}
@@ -568,7 +587,7 @@ async def _run_pipeline(
         }
         result["ai_deep_summary"] = ai_result
 
-    # 6. 报告渲染 + 多渠道投递
+    # 7. 报告渲染 + 多渠道投递
     # 投递不幂等(重跑会让用户收到重复消息),因此这里不向上抛异常触发重试,
     # 而是把失败原因收进结果:worker 记日志,单渠道失败已在 notification_logs 留痕。
     try:

@@ -99,6 +99,14 @@ class Settings(BaseSettings):
     # === 速率限制 ===
     AI_GLOBAL_RATE_LIMIT_PER_MINUTE: int = 30
     AI_PER_USER_RATE_LIMIT_PER_HOUR: int = 2
+    # 外部推送接口:同一用户每分钟最多推送次数,超限返回 429 + Retry-After
+    INGEST_RATE_LIMIT_PER_MINUTE: int = 30
+
+    # === 报告编排 ===
+    # 同一来源在单个分组里最多保留几条(防止单一平台刷屏)
+    REPORT_MAX_PER_SOURCE: int = 2
+    # 单个分组最多保留几条(控制报告长度与 AI token 成本)
+    REPORT_MAX_ITEMS_PER_GROUP: int = 15
 
     @model_validator(mode="after")
     def _reject_insecure_defaults_in_prod(self) -> "Settings":

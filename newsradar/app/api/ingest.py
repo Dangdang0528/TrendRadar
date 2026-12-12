@@ -9,8 +9,13 @@
 参与事件聚合、AI 总结与多渠道投递。
 """
 
+import math
+import time
+from threading import Lock
+
 from fastapi import APIRouter, HTTPException, Query, status
 
+from app.config import get_settings
 from app.deps import CurrentUser, DbSession, IngestUser
 from app.schemas.inbound import (
     InboundNewsList,
@@ -24,10 +29,53 @@ from app.services import inbound_service
 
 router = APIRouter(prefix="/ingest", tags=["ingest"])
 
+# ── 推送限流(进程内滑动窗口) ────────────────────────────────
+# 只挡"同一用户狂推",不追求多实例精确一致:限流是保护措施,不是计费依据。
+_RATE_WINDOW_SECONDS = 60.0
+_RATE_LOCK = Lock()
+# user_id -> 窗口内每次被放行的时刻(monotonic 秒)
+_RATE_HITS: dict[int, list[float]] = {}
+
+
+def reset_rate_limit() -> None:
+    """清空限流状态(测试用)"""
+    with _RATE_LOCK:
+        _RATE_HITS.clear()
+
+
+def _consume_quota(user_id: int, limit: int) -> int:
+    """记一次请求;返回 0 表示放行,否则返回建议的重试秒数(Retry-After)"""
+    now = time.monotonic()
+    with _RATE_LOCK:
+        hits = _RATE_HITS.setdefault(user_id, [])
+        # 丢掉滑出窗口的记录
+        hits[:] = [t for t in hits if now - t < _RATE_WINDOW_SECONDS]
+        if len(hits) >= limit:
+            retry = _RATE_WINDOW_SECONDS - (now - hits[0])
+            return max(1, math.ceil(retry))
+        hits.append(now)
+        return 0
+
 
 @router.post("/news", response_model=InboundPushOut)
-async def push_news(payload: InboundPushIn, user: IngestUser, db: DbSession):
-    """外部来源推送新闻(批量,单次最多 50 条;重复标题+链接会被忽略)"""
+async def push_news(
+    payload: InboundPushIn,
+    user: IngestUser,
+    db: DbSession,
+):
+    """外部来源推送新闻(批量,单次最多 50 条;重复标题+链接会被忽略)
+
+    每人每分钟最多 INGEST_RATE_LIMIT_PER_MINUTE 次,超限返回 429。
+    """
+    limit = get_settings().INGEST_RATE_LIMIT_PER_MINUTE
+    retry_after = _consume_quota(user.id, limit) if limit > 0 else 0
+    if retry_after:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"推送过于频繁,每分钟最多 {limit} 次",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     items = [item.model_dump() for item in payload.items]
     result = await inbound_service.push_news(db, user.id, items)
     return InboundPushOut(**result)
