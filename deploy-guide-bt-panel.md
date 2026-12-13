@@ -12,7 +12,9 @@
 | 能不能部署到宝塔？ | 可以。推荐 **Docker Compose** 方式；也可以原生部署（Python 项目管理器）。 |
 | 部署后能不能**自动采集**新闻？ | ✅ **能**。`worker` 容器每分钟按 `cron_expr` 扫描，到点自动抓取。 |
 | 部署后能不能**按用户设置自动推送**？ | ✅ **能**。按用户时区换算触发时间，到点走「抓取 → AI → 渲染 → 多渠道投递」。 |
-| 部署后能用什么？ | ✅ 自动/手动抓取、正文抽取、AI 深度总结、渠道管理、真实投递测试、投递记录（含触发来源）。 |
+| 部署后能用什么？ | ✅ 自动/手动抓取、正文抽取、AI 深度总结、事件聚合、外部推送（扩信源）、渠道管理、真实投递测试、投递记录（含触发来源）。 |
+| 外部系统怎么接入？ | ✅ `POST /api/v1/ingest/news`（请求头 `X-Ingest-Token`）。令牌在控制台「外部推送」页生成；条目在下一次定时流水线并入报告。 |
+| 推送有频率限制吗？ | ✅ 默认每人 30 次/分，超限返回 `429 + Retry-After`；可通过 `INGEST_RATE_LIMIT_PER_MINUTE` 调整。 |
 | 自动推送靠什么实现？ | Arq worker + `tick` 扫描循环（见 §7）；Redis 提供队列、去重与 per-user 互斥锁。 |
 
 > 一句话：**部署后即可自动跑**。`docker compose up` 会同时拉起 api / worker / db / redis 四个容器。
@@ -97,10 +99,11 @@ docker compose version
 
 ```sh
 cd /www/wwwroot
-mkdir -p newsradar-project && cd newsradar-project
-git clone <trendradar 仓库> trendradar
-git clone <newsradar 仓库> newsradar
-# 若 trendradar 是主仓库的子目录,按实际结构调整到同级
+# 整个仓库克隆到 newsradar-project（仓库根目录就是 Dockerfile 的 build context）
+git clone <仓库地址> newsradar-project
+cd newsradar-project
+# 克隆完应能看到与下面树状图一致的结构
+ls
 ```
 
 ---
@@ -133,10 +136,22 @@ TRENDRADAR_WORK_DIR=/app/vendor
 APP_BASE_URL=https://news.example.com
 ```
 
-三个易踩的坑：
+可选调优（不写则使用默认值，推荐显式写上便于日后排查）：
+
+```ini
+# 外部推送限流：每人每分钟最多推送次数
+INGEST_RATE_LIMIT_PER_MINUTE=30
+# 报告编排：同一来源在单个分组里最多保留几条
+REPORT_MAX_PER_SOURCE=2
+# 报告编排：单个分组最多保留几条
+REPORT_MAX_ITEMS_PER_GROUP=15
+```
+
+四个易踩的坑：
 
 | 坑 | 说明 |
 |---|---|
+| `docker-compose.yml` 覆盖 `.env` 的 `DATABASE_URL` | compose 的 `environment` 优先级高于 `env_file`，仓库里写死了 `newsradar:newsradar`。生产改数据库密码时，要同时改 api/worker 的 `DATABASE_URL` 与 db 服务的 `POSTGRES_PASSWORD`，否则只改 `.env` 不生效。 |
 | `APP_ENV=prod` 但密钥没换 | 服务会**拒绝启动**并报「禁止使用默认密钥」。这是有意的保护（`app/config.py` 的 `model_validator`），不是 bug。 |
 | `CREDENTIAL_ENCRYPTION_KEY` 必须是合法 Fernet key | 随便填字符串会启动失败；旧版本会静默派生，现已改为 fail-fast。 |
 | 该 key 一经启用**不可更换** | 更换后所有已存渠道凭证解不开（表现为「凭证不完整」）。**务必先备份该值**。 |
@@ -190,7 +205,7 @@ volumes:
 | 容器 | 作用 |
 |---|---|
 | `api` | FastAPI + 前端 SPA，启动前自动 `alembic upgrade head` |
-| `worker` | Arq worker，每分钟扫描调度、到点执行抓取与推送 |
+| `worker` | Arq worker，每分钟扫描调度；到点执行「抓取 → 外部推送并入 → 事件聚合 → AI → 投递」 |
 | `db` | PostgreSQL 16，存用户/订阅/渠道/调度/投递记录 |
 | `redis` | 任务队列、`job_id` 去重、per-user 互斥锁 |
 
@@ -218,9 +233,9 @@ cd /www/wwwroot/newsradar-project
 python3.12 -m venv venv
 source venv/bin/activate
 
-# 先装上游(它是 path 依赖,必须先就位)
+# 先装上游:仓库根目录的 pyproject.toml(trendradar 是其中的包目录,不能单独装)
 pip install -U pip
-pip install -e ./trendradar
+pip install -e .
 
 # 再装本应用:注意版本必须钉住,原因见 §1.1
 pip install \
@@ -230,6 +245,7 @@ pip install \
   "pydantic==2.11.7" "pydantic-settings==2.10.1" "email-validator==2.3.0" \
   "python-jose[cryptography]==3.5.0" "passlib[bcrypt]==1.7.4" "bcrypt==4.0.1" \
   "cryptography==43.0.3" "trafilatura==2.0.0" "arq==0.26.1" "redis==5.2.1" \
+  "croniter==6.0.0" \
   "aiosmtplib>=2.0"
 
 cd newsradar
@@ -296,7 +312,7 @@ proxy_send_timeout 300s;
 每分钟 ──► tick(扫描 user_schedules.enabled=true 且 next_run_at <= now)
               ├─ 未到期        → 跳过
               ├─ 到点在窗口内   → enqueue_job(run_user_pipeline, job_id=run:{uid}:{到点时间})
-              │                   └─► 抓取 → AI 深度总结 → 渲染 → 多渠道投递
+              │                   └─► 抓取 → 并入外部推送 → 事件聚合 → AI 深度总结 → 渲染 → 多渠道投递
               └─ 上次是空的     → 只补算 next_run_at(不立刻打扰)
             └─ 同批提交:把 next_run_at 推进到下一次
 ```
@@ -339,12 +355,79 @@ docker exec -it newsradar-redis redis-cli keys 'arq:*'              # 队列里�
 
 ---
 
-## 8. 上线检查清单
+## 8. 事件聚合与外部推送（新增能力）
+
+### 8.1 事件聚合：同一事件只推一条
+
+同一件事会被微博/百度/头条等多个平台重复收录，流水线在投递前先聚合：
+
+- 多平台报道合并为一条代表条目，报告标题追加「（N家媒体报道）」
+- 热度 = 独立来源数按 24 小时半衰期衰减（同一来源只计一次）
+- 判定是确定性的（标题归一化 + 相似度 + 数字/否定词冲突否决），不调用模型、零额外成本
+- 控制台「事件聚合」页可看「原始条目 / 聚合后事件 / 多来源事件」统计，按「最少来源数」筛选、按热度排序、展开各媒体报道
+
+聚合之后还有一层**报告编排**，用于控制篇幅与来源配比：
+
+| 规则 | 默认值 | 配置项 |
+|---|---|---|
+| 同一来源在单个分组内最多几条 | 2 | `REPORT_MAX_PER_SOURCE` |
+| 单个分组最多几条 | 15 | `REPORT_MAX_ITEMS_PER_GROUP` |
+
+> 所以报告条目数少于抓取条数是**预期行为**（去重 + 编排），不是抓取失败。
+
+### 8.2 外部推送（扩信源）
+
+内置平台与 RSS 之外，自建爬虫、自动化工具等长尾来源可以通过 HTTP 把新闻推进来，进入同一个聚合与投递流程。
+
+**第一步：在控制台生成令牌**
+
+「外部推送」页 →「生成令牌」。明文只显示一次（服务端只存 SHA-256），**重新生成会立即作废旧令牌**。
+
+**第二步：调用推送接口**
+
+接口与网页同域，经 Nginx 走 HTTPS，无需额外开放端口：
+
+```sh
+curl -X POST https://news.example.com/api/v1/ingest/news \
+  -H "X-Ingest-Token: nr_xxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "items": [
+          {
+            "title": "某地发布寒潮预警",
+            "url": "https://example.com/news/a",
+            "source": "我的爬虫",
+            "summary": "可选摘要",
+            "published_at": "2026-12-13T09:00:00+08:00"
+          }
+        ]
+      }'
+```
+
+返回：`{"accepted":1,"duplicates":0}`。
+
+| 约束 | 说明 |
+|---|---|
+| 单次条数 | 最多 50 条，超出返回 422 |
+| 去重 | 按「归一化标题 + URL」判重，重复条目计入 `duplicates`，不重复入库 |
+| 限流 | 每人每分钟最多 `INGEST_RATE_LIMIT_PER_MINUTE`（默认 30）次，超限 `429` + `Retry-After` |
+| 鉴权 | `X-Ingest-Token` 无效/已轮换/缺失均返回 `401` |
+
+**第三步：等待下一次定时流水线并入报告**
+
+- 条目先以 `pending` 入库，下一次 worker 定时触发的流水线把它并入「外部推送」分组，参与事件聚合、AI 总结与投递
+- 投递成功后置为 `consumed`；投递失败则保持 `pending`，留给下一次
+- ⚠️ 控制台「立即抓取」只跑抓取，**不消费**推送条目；没有启用调度的话，条目会一直停在 `pending`
+- 「外部推送」页可查看最近条目、来源与 `pending/consumed` 状态
+
+---
+
+## 9. 上线检查清单
 
 | # | 检查 | 通过标准 |
 |---|---|---|
 | 1 | 镜像构建 | `docker compose build` 无报错 |
-| 2 | 迁移 | `alembic current` 显示 `0005_sqlite_pk_autoincrement`（HEAD） |
+| 2 | 迁移 | `alembic current` 显示 `0007_inbound_news`（HEAD） |
 | 3 | 健康 | `/health/ready` 的 db/redis 均 ok |
 | 4 | 首页 | `/` 返回 `text/html`（不是 JSON 提示） |
 | 5 | 注册登录 | 能注册并登录，JWT 正常 |
@@ -357,10 +440,13 @@ docker exec -it newsradar-redis redis-cli keys 'arq:*'              # 队列里�
 | 12 | 安全 | `DEBUG=false`；`/api/v1/debug/*` 返回 404；CORS 已收敛为自有域名 |
 | 13 | 持久化 | 重启容器后 `output/news/` 数据仍在 |
 | 14 | 备份 | 有 PG 定时备份 + `.env` 的 `CREDENTIAL_ENCRYPTION_KEY` 异地留存 |
+| 15 | 事件聚合 | 「事件聚合」页显示三张统计卡与事件列表；多来源事件可展开 N 家媒体 |
+| 16 | 外部推送 | 控制台生成令牌 → 按 §8.2 curl 推送返回 `accepted ≥ 1` → 页面显示 `pending` → 下一次调度投递后变 `consumed` |
+| 17 | 推送限流 | 连续超量推送返回 `429` 且带 `Retry-After`（可临时调小 `INGEST_RATE_LIMIT_PER_MINUTE` 验证后改回） |
 
 ---
 
-## 9. 运维手册
+## 10. 运维手册
 
 ```sh
 cd /www/wwwroot/newsradar-project
@@ -383,7 +469,7 @@ $C up --build -d
 
 ---
 
-## 10. 常见故障对照表
+## 11. 常见故障对照表
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -399,10 +485,14 @@ $C up --build -d
 | 定时任务不生效 | worker 没起 / cron 未保存 / 超出补跑窗口 | 看 `logs -f worker` 是否有「调度扫描」输出；核对「调度」页 `next_run_at` |
 | 自动推送把同一份报告发了两次 | 宝塔计划任务与 worker 重复触发 | 只保留 worker，见 §7.4 |
 | worker 抓到了数据但 api 看不到 | 两个容器没共用 `newsradar_output` 卷 | 见 §5.3 与 §7.3 |
+| 推送接口返回 401 | 令牌缺失/写错/已轮换 | 「外部推送」页确认前缀，重新生成后用新令牌 |
+| 推送接口返回 429 | 超过每分钟推送次数上限 | 降低推送频率，或调大 `INGEST_RATE_LIMIT_PER_MINUTE` |
+| 推送返回 `accepted` 但报告里没有 | 条目仍是 `pending`：未到下一次定时流水线，或未启用调度；投递失败也会保留 `pending` | 看「外部推送」页状态与 `logs -f worker`，见 §8.2 |
+| 报告里同一来源只剩 2 条 / 条目变少 | 命中报告编排上限（同来源 2 条、单组 15 条），属预期行为 | 需要更多时调 `REPORT_MAX_PER_SOURCE` / `REPORT_MAX_ITEMS_PER_GROUP` |
 
 ---
 
-## 11. 上线后的安全收尾（强烈建议）
+## 12. 上线后的安全收尾（强烈建议）
 
 以下问题已确认存在，部署前修掉成本很低：
 
@@ -413,6 +503,7 @@ $C up --build -d
 | P1 | 渠道测试可被用来请求任意地址（SSRF） | 出站请求统一做私网/回环地址拦截 |
 | P1 | JWT 无吊销机制，24h 有效 | 缩短有效期 + `jti` 黑名单 |
 | P1 | `.env` 与数据库文件权限 | `chmod 600 .env`；不要把 `*.db` 提交进仓库 |
+| P1 | 推送令牌等同「写入权限」，且限流为进程内计数 | 令牌泄露立即在控制台轮换；多副本部署时限流按实例计，必要时在 Nginx 层再加一层 `limit_req` |
 
 ---
 
@@ -424,7 +515,10 @@ $C up --build -d
 | 依赖组合可用 | 该 venv 内 import 应用 | starlette / sse-starlette / fastapi 均正常 |
 | `docker-compose.yml` | YAML 解析 + 字段校验 | 通过；`api.command` 无 `--reload`，`volumes` 含 `newsradar_output` |
 | Dockerfile COPY 源 | 逐个检查 12 个源路径 | 全部存在，且不再被 `.dockerignore` 排除 |
-| 后端回归 | `pytest` | 83 passed（新增 27 个调度/worker 用例） |
+| 后端回归 | `pytest` | 138 passed（含调度/worker、事件聚合、外部推送、报告编排、推送限流用例） |
+| 迁移到最新 | `alembic upgrade head` | 成功到 `0007_inbound_news`（新增外部推送两表） |
+| 外部推送 | 真实 curl：正常推送 / 重复推送 / 超限推送 | `accepted`/`duplicates` 正确；限流临时调为 2 后第 3 次返回 `429` + `Retry-After: 60` |
+| 报告编排 | 注入 6 条（微博 4 / 百度 2）跑流水线 | `before=6 after=4`，`dropped_per_source=2` |
 | 运行态 | 重启后探活 | `/health` 200，`/` 返回 `text/html` |
 | 调度 API | PUT 合法 cron / 非法 cron / 关闭 / 重开 | 合法→`next_run_at=2026-12-12T01:00:00Z`（= 次日 09:00 北京）；非法→422；关闭→`null`；重开→重算 |
 | 自动推送全链路 | 真实 DB：置 `next_run_at` 过期 → `tick` → 执行任务 → 本地 Webhook 接收 | `due=1 queued=1`，job_id `run_user_pipeline:1:20261211T1315`；执行 45.1s；抓取 255 条；投递 `webhook=True`；记录 `trigger=schedule status=success items=11`，接收端收到真实报告正文 |
@@ -439,7 +533,7 @@ $C up --build -d
 
 ## 附：CORS / 限流等上线前建议
 
-见 §11，不阻塞部署，但建议同时处理。
+见 §12，不阻塞部署，但建议同时处理。
 
 ---
 
