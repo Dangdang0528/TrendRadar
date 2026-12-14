@@ -480,6 +480,7 @@ $C up --build -d
 |---|---|---|
 | 构建报 `No matching distribution found for psycopg-binary==3.2.9` | PyPI 无此版本 | 见 §1.1 |
 | 构建卡在 pip/npm 下载、报 `ReadTimeoutError`（可能几十分钟后失败） | 服务器访问官方源不稳定 | 已默认国内镜像，重试构建即可；仍失败换源：`docker compose ... build --no-cache api --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple --build-arg PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn` |
+| 容器反复重启，日志报 `No module named 'alembic.config'` | 镜像的 `PYTHONPATH` 含 `/app/newsradar`，该目录下 `alembic/` 迁移目录遮蔽了 alembic 包 | 已修复（`PYTHONPATH=/app/vendor`）；重新构建镜像即可，无需改 `.env` |
 | 构建报 `starlette` 版本冲突 | fastapi 与 mcp 约束互斥 | 见 §1.1 钉版本 |
 | 首页返回一段 JSON `{"hint": ...}` | 镜像缺 `frontend/dist` | 见 §1.2 |
 | 启动即退出，日志提示「禁止使用默认密钥」 | `APP_ENV=prod` 但未换密钥 | 换 `SECRET_KEY` 与 `CREDENTIAL_ENCRYPTION_KEY` |

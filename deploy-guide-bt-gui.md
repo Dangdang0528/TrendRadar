@@ -214,6 +214,7 @@ proxy_send_timeout 300s;
 | 编排部署报 `build context` / 文件不存在 | 核对 YAML 里 3 处 `/www/wwwroot/newsradar-project` 与实际解压目录完全一致 |
 | 构建时卡在 pip/npm 下载、最终报超时 | 已默认国内镜像，点「重建 / 重新部署」重试；多次失败再检查服务器出网 |
 | api 启动即退出，日志提示「禁止使用默认密钥」 | `.env` 没生效：确认文件名叫 `.env`（不是 `.env.btpanel`），且与 YAML 的 `env_file` 路径一致 |
+| api 反复重启，日志报 `No module named 'alembic.config'` | 旧版镜像的路径问题，已修复；用最新代码包「重建」一次即可 |
 | api 日志提示数据库连接失败 | YAML 里数据库密码 3 处不一致；改完点「重建」 |
 | 首页返回一段 JSON `{"hint": ...}` | 镜像里前端没构建成功：看构建日志里 `npm run build`，修复后「重建」 |
 | 反代 502 | `newsradar-api` 未运行，或目标端口不是 8000 |

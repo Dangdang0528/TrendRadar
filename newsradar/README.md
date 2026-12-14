@@ -261,6 +261,7 @@ docker compose -f newsradar/docker-compose.yml up --build -d
 | 反代 502 | 反代目标写错端口,或 api 容器未起来;先本机 `curl localhost:8000` 排障 |
 | 变更密钥后旧渠道失效 | `CREDENTIAL_ENCRYPTION_KEY` 变了导致凭证无法解密;该值须持久、稳定 |
 | 构建卡在 pip/npm 下载、报 `ReadTimeoutError` | 已默认国内镜像,重试构建;仍失败用 `--build-arg PIP_INDEX_URL=...` 换源 |
+| 容器反复重启,日志报 `No module named 'alembic.config'` | 镜像 `PYTHONPATH` 遮蔽了 alembic 包,已修复;重新构建镜像 |
 | 外部推送返回 401 | 令牌缺失/写错/已轮换;到「外部推送」页重新生成 |
 | 外部推送返回 429 | 超过每分钟次数上限;降低频率或调大 `INGEST_RATE_LIMIT_PER_MINUTE` |
 | 推送成功但报告里没有 | 条目仍是 `pending`:未到下一次定时流水线,或未启用调度;投递失败也会保留 |

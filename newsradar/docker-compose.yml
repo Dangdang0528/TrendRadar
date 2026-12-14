@@ -23,7 +23,8 @@ services:
       # 不显式指定会退回默认值 /workspace(镜像内不存在),抓取数据会落到卷外。
       - TRENDRADAR_WORK_DIR=/app/vendor
     ports:
-      - "8000:8000"
+      # 只绑本机:公网访问走 Nginx 反代,8000 不直接暴露
+      - "127.0.0.1:8000:8000"
     volumes:
       # 抓取结果落在 TRENDRADAR_WORK_DIR/output,不挂卷则重建镜像即丢历史数据
       - newsradar_output:/app/vendor/output
@@ -71,7 +72,8 @@ services:
       - POSTGRES_PASSWORD=newsradar
       - POSTGRES_DB=newsradar
     ports:
-      - "5432:5432"
+      # 仅本机可见,避免数据库端口暴露到公网
+      - "127.0.0.1:5432:5432"
     volumes:
       - newsradar_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -85,7 +87,8 @@ services:
     image: redis:7-alpine
     container_name: newsradar-redis
     ports:
-      - "6379:6379"
+      # 仅本机可见,避免 Redis 端口暴露到公网
+      - "127.0.0.1:6379:6379"
     volumes:
       - newsradar_redisdata:/data
     restart: unless-stopped

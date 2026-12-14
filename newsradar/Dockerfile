@@ -72,7 +72,11 @@ WORKDIR /app/newsradar
 # === 步骤 4:安装 newsradar 自身(含所有依赖)===
 RUN pip install -e .
 
-ENV PYTHONPATH=/app/newsradar:/app/vendor
+# 注意:不要把 /app/newsradar 加进来。该目录下的 alembic/ 是迁移脚本目录(含 __init__.py),
+# 一旦进入 PYTHONPATH 会遮蔽 site-packages 里的 alembic 包,启动时报
+# ModuleNotFoundError: No module named 'alembic.config'。
+# newsradar 已通过 `pip install -e .` 安装,app 包无需额外路径。
+ENV PYTHONPATH=/app/vendor
 
 EXPOSE 8000
 
