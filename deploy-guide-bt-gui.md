@@ -128,6 +128,8 @@ volumes:
 
 点「部署 / 启动」。首次会构建镜像并安装前后端依赖，**需要等几分钟**，构建日志可在编排详情里查看。
 
+> 构建已默认使用国内镜像（apt/pip 阿里云、npm npmmirror）。如果长时间卡在下载并报超时，直接再点一次「重建 / 重新部署」重试即可。
+
 > 若面板没有「编排/Compose」入口：先在软件商店把「Docker 管理器」和宝塔本体升级到最新版；
 > 仍没有则只能用终端版，见 [deploy-guide-bt-panel.md](deploy-guide-bt-panel.md) §5。
 
@@ -210,6 +212,7 @@ proxy_send_timeout 300s;
 | 现象 | 处理 |
 |---|---|
 | 编排部署报 `build context` / 文件不存在 | 核对 YAML 里 3 处 `/www/wwwroot/newsradar-project` 与实际解压目录完全一致 |
+| 构建时卡在 pip/npm 下载、最终报超时 | 已默认国内镜像，点「重建 / 重新部署」重试；多次失败再检查服务器出网 |
 | api 启动即退出，日志提示「禁止使用默认密钥」 | `.env` 没生效：确认文件名叫 `.env`（不是 `.env.btpanel`），且与 YAML 的 `env_file` 路径一致 |
 | api 日志提示数据库连接失败 | YAML 里数据库密码 3 处不一致；改完点「重建」 |
 | 首页返回一段 JSON `{"hint": ...}` | 镜像里前端没构建成功：看构建日志里 `npm run build`，修复后「重建」 |

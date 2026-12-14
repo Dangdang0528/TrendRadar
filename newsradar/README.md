@@ -200,6 +200,7 @@ docker compose -f newsradar/docker-compose.yml up --build -d
 ```
 
 - `-d` 后台运行;第一次会构建镜像,耗时较长。
+- 构建默认使用国内镜像源(pip/apt 阿里云、npm npmmirror);海外部署可用 `--build-arg` 覆盖,见 Dockerfile 头部注释。
 - 共 4 个容器:db → redis → api(api 命令自动执行 `alembic upgrade head`,HEAD 为 `0007_inbound_news`),worker 随后启动负责每分钟调度。
 
 检查状态与日志:
@@ -259,6 +260,7 @@ docker compose -f newsradar/docker-compose.yml up --build -d
 | `/health/ready` 显示 db/redis fail | 检查 db/redis 容器是否启动:`docker compose ps` |
 | 反代 502 | 反代目标写错端口,或 api 容器未起来;先本机 `curl localhost:8000` 排障 |
 | 变更密钥后旧渠道失效 | `CREDENTIAL_ENCRYPTION_KEY` 变了导致凭证无法解密;该值须持久、稳定 |
+| 构建卡在 pip/npm 下载、报 `ReadTimeoutError` | 已默认国内镜像,重试构建;仍失败用 `--build-arg PIP_INDEX_URL=...` 换源 |
 | 外部推送返回 401 | 令牌缺失/写错/已轮换;到「外部推送」页重新生成 |
 | 外部推送返回 429 | 超过每分钟次数上限;降低频率或调大 `INGEST_RATE_LIMIT_PER_MINUTE` |
 | 推送成功但报告里没有 | 条目仍是 `pending`:未到下一次定时流水线,或未启用调度;投递失败也会保留 |

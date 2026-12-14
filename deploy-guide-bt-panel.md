@@ -171,6 +171,10 @@ docker compose -f newsradar/docker-compose.yml up --build -d
 
 启动顺序由 `depends_on` 保证：db（healthy）→ redis → api。api 启动命令会自动执行 `alembic upgrade head`。
 
+> 构建已默认使用国内镜像（apt/pip 走阿里云，npm 走 npmmirror），无需额外配置。
+> 若在海外或镜像不可用，可在命令末尾覆盖：
+> `--build-arg PIP_INDEX_URL=https://pypi.org/simple --build-arg PIP_TRUSTED_HOST=pypi.org --build-arg NPM_REGISTRY=https://registry.npmjs.org --build-arg APT_MIRROR=deb.debian.org`。
+
 ### 5.2 校验
 
 ```sh
@@ -461,7 +465,8 @@ $C exec api alembic upgrade head   # 手动迁移
 $C exec -T db pg_dump -U newsradar newsradar | gzip > /www/backup/nr_$(date +%F).sql.gz
 
 # 升级
-git -C trendradar pull && git -C newsradar pull
+cd /www/wwwroot/newsradar-project
+git pull
 $C up --build -d
 ```
 
@@ -474,6 +479,7 @@ $C up --build -d
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | 构建报 `No matching distribution found for psycopg-binary==3.2.9` | PyPI 无此版本 | 见 §1.1 |
+| 构建卡在 pip/npm 下载、报 `ReadTimeoutError`（可能几十分钟后失败） | 服务器访问官方源不稳定 | 已默认国内镜像，重试构建即可；仍失败换源：`docker compose ... build --no-cache api --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple --build-arg PIP_TRUSTED_HOST=pypi.tuna.tsinghua.edu.cn` |
 | 构建报 `starlette` 版本冲突 | fastapi 与 mcp 约束互斥 | 见 §1.1 钉版本 |
 | 首页返回一段 JSON `{"hint": ...}` | 镜像缺 `frontend/dist` | 见 §1.2 |
 | 启动即退出，日志提示「禁止使用默认密钥」 | `APP_ENV=prod` 但未换密钥 | 换 `SECRET_KEY` 与 `CREDENTIAL_ENCRYPTION_KEY` |
